@@ -50,10 +50,11 @@ anyone holding the file:
   reaches the gallery. Photos are cropped and rotated before they are stored, and EXIF
   (including GPS) is dropped. Drag a photo into the text and place it left, centre or right
   in three sizes, with text beside it.
-- Links between entries (type `[[`), backlinks, and a graph of links. In the graph you drag
-  one entry onto another to link them, and again to unlink.
-- Folders, tags, pins, colours, search with `#tag` filters, and search inside an entry that
-  fades everything but the matches. A trash with 30-day expiry.
+- Links between entries and folders (type `[[`, or the links panel of an entry, which shows
+  both directions as a list or a graph), backlinks, and a graph of links where folders are
+  squares. In the graph you drag one entry onto another to link them, and again to unlink.
+- Folders inside folders to any depth, tags, pins, colours, search with `#tag` filters, and
+  search inside an entry that fades everything but the matches. A trash with 30-day expiry.
 
 **Vaults**
 - Create a vault, change its password, delete it (its blocks are overwritten with random
@@ -77,13 +78,24 @@ anyone holding the file:
 - No `INTERNET` permission. No WebView: Markdown is rendered natively.
 - Screenshots and screen recording are blocked unless allowed in the settings. The recent
   apps preview is always hidden.
-- Incognito keyboard flag and no autofill in every field. "Share", "Translate" and web search
-  are removed from the text selection menu. Copied text is marked sensitive and cleared after
-  60 s, or copying can be turned off entirely.
+- Incognito keyboard flag and no autofill in every field. The flag can be turned off in the
+  settings for a keyboard that should learn your words; password fields keep it. "Share",
+  "Translate" and web search are removed from the text selection menu. Copied text is marked
+  sensitive and cleared after 60 s, or copying can be turned off entirely.
 - Lock on screen off, after idle time and in the background. A fixed 1 s pause after every
   answer that tells whether a password opens a vault.
 - Backup and device transfer are disabled. Plaintext never touches the disk outside the
   encrypted container.
+- If the app crashes, the error and the code locations (no entry text, no device name) are
+  kept in one file, so the settings can offer the report for an issue. Deleting it there
+  removes it.
+
+**Android 7.1 and later.** Android 7 lacks two things the app relies on. Keyboards there are not
+bound by the incognito flag (it came with Android 8), so whether the keyboard learns the words
+of your entries depends on the keyboard: use one with its own incognito mode, or turn learning
+off. Until Android 10 any app can read the clipboard in the background, so turn copying off in
+the settings. Android 7 also gets no security updates any more. The unlock screen says so on
+Android 7.
 
 ## Syncing between phones
 
@@ -143,13 +155,13 @@ You need JDK 17, the Android SDK with NDK `27.2.12479018`, Rust with the Android
 and [`cargo-ndk`](https://github.com/bbqsrc/cargo-ndk):
 
 ```sh
-rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android
 cargo install cargo-ndk --version 4.1.2 --locked
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
 ./gradlew :app:assembleRelease
 ```
 
-Gradle builds the Rust core for all three ABIs and generates the Kotlin bindings itself.
+Gradle builds the Rust core for all four ABIs and generates the Kotlin bindings itself.
 Tests:
 
 ```sh

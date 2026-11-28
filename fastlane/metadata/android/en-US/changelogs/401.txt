@@ -1,0 +1,7 @@
+Folders inside folders, shown as cards next to notes.
+Links to folders; the graph draws folders as squares.
+A links panel in every entry: both directions, as a list or a graph, and a way into the full graph.
+The plus offers a note or a folder. On to-dos a tap adds tasks from a line at the bottom, a long press opens a full task.
+Android 7.1 and x86 devices.
+The incognito keyboard can be turned off (never for passwords).
+A crash report in the settings.

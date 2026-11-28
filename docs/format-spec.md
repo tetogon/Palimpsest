@@ -252,12 +252,19 @@ tag u8 ‖ len (LEB128, ≤ 4 bytes, ≤ 2²⁰) ‖ value[len]
 | 0x09 | `attachment` | nested TLV (§6.4) | PUT, repeatable |
 | 0x0A | `keywrap_id` | 16 bytes | REVOKE_KEYWRAP |
 | 0x10 | `done` | u8 = 1; absent = not done | PUT of a to-do |
-| 0x11 | `folder` | 16 bytes: the folder's `entry_id` | PUT |
+| 0x11 | `folder` | 16 bytes: the folder's `entry_id`. On a folder: its parent folder (absent = top level) | PUT |
 | 0x12 | `color` | u8 1..=8, palette index; absent = no colour | PUT |
 | 0x13 | `pinned` | u8 = 1 | PUT |
 | 0x14 | `trashed` | u64, unix ms when moved to the trash. After 30 days the entry is deleted (DELETE) at unlock | PUT |
-| 0x15 | `order` | u32 LE, a folder's place in the folder row; absent = after the ordered ones, by name | PUT of a folder |
+| 0x15 | `order` | u32 LE, a folder's place among the folders with the same parent; absent = after the ordered ones, by name | PUT of a folder |
 | 0x40–0x7F | settings (§10) | | settings PUT |
+
+Folders form a tree through `folder`. A parent that does not exist (deleted, or not yet
+merged in) puts the folder at the top level. Two devices can move two folders into each other
+before they sync; such a loop is cut at the folder with the smallest `entry_id`, which goes to
+the top level, so every device shows the same tree. A note in a subfolder is also shown in
+every folder above it. Deleting a folder moves its notes and subfolders to its parent.
+Versions before 0.5.0 ignore `folder` on folders and show them all at the top level.
 
 Unknown tags MUST be kept as they are when an entry is rewritten (forward compatibility).
 A repeated non-repeatable tag, a `len` beyond the buffer or invalid UTF-8 mean the whole
@@ -266,7 +273,8 @@ operation is rejected.
 Bodies are Markdown. A photo placed in the text is a line of its own,
 `![<left|center|right> <s|m|l>](att:<seed>)`; when it is small or medium and on a side, the
 lines right after it, up to the first blank line, are the text beside it. A link to another
-entry is `[text](note:<entry_id>)`. Lines starting with `:-: ` and `--: ` are centred and
+entry is `[text](note:<entry_id>)`, to a folder `[text](folder:<entry_id>)`. A folder has no
+text of its own: its `body` holds only the links it makes. Lines starting with `:-: ` and `--: ` are centred and
 right-aligned.
 
 ### 6.4 BLOB, an attachment (key `K_enc`)
