@@ -84,6 +84,7 @@ object MarkdownExport {
         var body = e.body
         for ((id, path) in attachments) body = body.replace("](att:$id)", "](${link(up + path)})")
         for ((id, path) in paths) body = body.replace("](note:$id)", "](${link(up + path)})")
+        body = Links.unlinkFolders(body)
         append(body)
         if (!body.endsWith("\n")) appendLine()
         e.conflictBody?.let {

@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
+import android.os.Build
 import android.text.InputType
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.graphics.toArgb
@@ -15,6 +16,7 @@ import android.text.method.PasswordTransformationMethod
 import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -39,6 +41,22 @@ import androidx.core.widget.doAfterTextChanged
 import app.palimpsest.R
 
 /**
+ * The incognito flag for a field: asks the keyboard not to learn what is typed. On unless
+ * turned off in the settings; password fields keep it either way.
+ */
+internal fun Context.incognitoFlag(password: Boolean = false): Int =
+    if (password || (applicationContext as PalimpsestApp).settings.values.value.incognitoKeyboard) {
+        EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+    } else {
+        0
+    }
+
+/** Keeps autofill services out of this field and its children (Android 8+; 7 has none). */
+internal fun View.noAutofill() {
+    if (Build.VERSION.SDK_INT >= 26) importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+}
+
+/**
  * Platform EditText, because Compose text fields cannot set
  * IME_FLAG_NO_PERSONALIZED_LEARNING (incognito keyboard). Autofill is disabled too:
  * a password manager remembering several passwords for this app would reveal that
@@ -56,6 +74,8 @@ fun SecureTextField(
     /** No underline: for fields drawn inside their own container (search, editor). */
     plain: Boolean = false,
     typeface: Typeface? = null,
+    /** Takes the focus and opens the keyboard when it appears. */
+    autoFocus: Boolean = false,
     onDone: (() -> Unit)? = null,
 ) {
     val currentOnChange by rememberUpdatedState(onValueChange)
@@ -79,9 +99,9 @@ fun SecureTextField(
                         else -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                             InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
                     }
-                    imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or
+                    imeOptions = context.incognitoFlag(password) or
                         (if (singleLine) EditorInfo.IME_ACTION_DONE else EditorInfo.IME_ACTION_NONE)
-                    importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+                    noAutofill()
                     this.hint = hint
                     textSize = textSizeSp
                     typeface?.let { this.typeface = it }
@@ -99,6 +119,12 @@ fun SecureTextField(
                         val text = it?.toString().orEmpty()
                         echo.emitted = text
                         currentOnChange(text)
+                    }
+                    if (autoFocus) {
+                        post {
+                            requestFocus()
+                            context.getSystemService(InputMethodManager::class.java)?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+                        }
                     }
                     setOnEditorActionListener { _, action, _ ->
                         val done = currentOnDone

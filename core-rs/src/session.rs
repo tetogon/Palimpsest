@@ -66,22 +66,32 @@ pub struct EntrySummary {
     pub tags: Vec<String>,
 }
 
-/// A Markdown link `[text](note:<id>)` from one entry to another.
+/// A Markdown link `[text](note:<id>)` or `[text](folder:<id>)` from an entry or a folder
+/// to another entry or folder.
 #[derive(uniffi::Record, Debug, PartialEq, Eq)]
 pub struct NoteLink {
     pub from_id: String,
     pub to_id: String,
 }
 
-/// Ids of every `](note:<32 hex>)` in `text`, in order, without repeats.
+/// Ids of every `](note:<32 hex>)` and `](folder:<32 hex>)` in `text`, in order, without
+/// repeats.
 pub(crate) fn note_targets(text: &str) -> Vec<Id> {
-    let mut out = Vec::new();
-    for (at, _) in text.match_indices("](note:") {
-        let start = at + "](note:".len();
-        if let Some(id) = text.get(start..start + 32).filter(|_| text[start + 32..].starts_with(')')).and_then(parse_id) {
-            if !out.contains(&id) {
-                out.push(id);
+    let mut found: Vec<(usize, Id)> = Vec::new();
+    for scheme in ["](note:", "](folder:"] {
+        for (at, _) in text.match_indices(scheme) {
+            let start = at + scheme.len();
+            let id = text.get(start..start + 32).filter(|_| text.get(start + 32..).is_some_and(|r| r.starts_with(')'))).and_then(parse_id);
+            if let Some(id) = id {
+                found.push((at, id));
             }
+        }
+    }
+    found.sort_by_key(|(at, _)| *at);
+    let mut out = Vec::new();
+    for (_, id) in found {
+        if !out.contains(&id) {
+            out.push(id);
         }
     }
     out
@@ -228,8 +238,14 @@ fn infos(p: &PutOp) -> Vec<AttachmentInfo> {
 pub struct Folder {
     pub folder_id: String,
     pub name: String,
-    /// Notes in it, not counting the trash.
+    /// The folder it is in; None at the top.
+    pub parent_id: Option<String>,
+    /// How many folders up to the top: 0 at the top.
+    pub depth: u32,
+    /// Notes right in it (not in its subfolders), not counting the trash.
     pub note_count: u32,
+    /// Its links to entries and folders, as Markdown links (a folder has no text of its own).
+    pub body: String,
 }
 
 fn attr<'a>(p: &'a PutOp, tag: u8) -> Option<&'a [u8]> {
@@ -892,32 +908,122 @@ impl Inner {
         Ok(n)
     }
 
-    pub fn create_folder(&mut self, heap: &Heap, cipher: &BlockCipher, name: &str) -> Result<Id> {
+    /// A new folder at the top, or inside `parent`.
+    pub fn create_folder(&mut self, heap: &Heap, cipher: &BlockCipher, name: &str, parent: Option<Id>) -> Result<Id> {
         self.keys()?;
+        if let Some(parent) = parent {
+            self.folder_head(&parent)?;
+        }
         let id = random_id();
-        let op = self.revision(id, None, ENTRY_FOLDER, name.to_owned(), String::new(), Vec::new());
+        let unknown = with_attr(&[], T_FOLDER, parent.map(|p| p.to_vec()));
+        let op = self.revision(id, None, ENTRY_FOLDER, name.to_owned(), String::new(), unknown);
         self.commit(heap, cipher, op)?;
         Ok(id)
+    }
+
+    fn folder_head(&self, id: &Id) -> Result<PutOp> {
+        let p = self.put_head(id).filter(|p| p.entry_type == ENTRY_FOLDER).cloned();
+        p.ok_or_else(|| CoreError::Invalid("no such folder".into()))
+    }
+
+    /// Moves folder `id` into `parent` (None: to the top), after the folders placed there.
+    /// A folder cannot go into itself or into one of its own subfolders.
+    pub fn move_folder(&mut self, heap: &Heap, cipher: &BlockCipher, id: Id, parent: Option<Id>) -> Result<()> {
+        self.keys()?;
+        let p = self.folder_head(&id)?;
+        if let Some(parent) = parent {
+            self.folder_head(&parent)?;
+            let parents = self.folder_parents();
+            if self.ancestors(&parents, parent).any(|a| a == id) {
+                return Err(CoreError::Invalid("a folder cannot go into itself".into()));
+            }
+        }
+        if folder_of(&p) == parent {
+            return Ok(());
+        }
+        let unknown = with_attr(&with_attr(&p.unknown, T_FOLDER, parent.map(|x| x.to_vec())), T_ORDER, None);
+        let op = self.revision(id, Some(&p), ENTRY_FOLDER, p.title.clone(), p.body.clone(), unknown);
+        self.commit(heap, cipher, op)
+    }
+
+    /// Every folder's parent as shown. The `folder` attribute of a folder names its parent;
+    /// a parent that is gone puts the folder at the top, and a loop (two phones moving two
+    /// folders into each other before they sync) is cut at its smallest id, so every phone
+    /// shows the same tree.
+    fn folder_parents(&self) -> HashMap<Id, Option<Id>> {
+        let folders: Vec<&PutOp> = self
+            .state
+            .entries
+            .keys()
+            .filter_map(|id| self.put_head(id))
+            .filter(|p| p.entry_type == ENTRY_FOLDER)
+            .collect();
+        let ids: HashSet<Id> = folders.iter().map(|p| p.entry_id).collect();
+        let mut parents: HashMap<Id, Option<Id>> =
+            folders.iter().map(|p| (p.entry_id, folder_of(p).filter(|f| ids.contains(f) && *f != p.entry_id))).collect();
+        // Walk up from each folder; a walk that comes back onto itself has found a loop.
+        let mut done: HashSet<Id> = HashSet::new();
+        let mut starts: Vec<Id> = ids.iter().copied().collect();
+        starts.sort();
+        for start in starts {
+            let mut path: Vec<Id> = Vec::new();
+            let mut on_path: HashSet<Id> = HashSet::new();
+            let mut cur = Some(start);
+            while let Some(c) = cur {
+                if done.contains(&c) {
+                    break;
+                }
+                if !on_path.insert(c) {
+                    let from = path.iter().position(|x| *x == c).unwrap_or(0);
+                    let cut = path[from..].iter().min().copied().unwrap_or(c);
+                    parents.insert(cut, None);
+                    break;
+                }
+                path.push(c);
+                cur = parents.get(&c).copied().flatten();
+            }
+            done.extend(path);
+        }
+        parents
+    }
+
+    /// `id`, its parent, that one's parent, and so on up to the top.
+    fn ancestors<'a>(&self, parents: &'a HashMap<Id, Option<Id>>, id: Id) -> impl Iterator<Item = Id> + 'a {
+        std::iter::successors(Some(id), move |c| parents.get(c).copied().flatten()).take(parents.len() + 1)
     }
 
     pub fn rename_folder(&mut self, heap: &Heap, cipher: &BlockCipher, id: Id, name: &str) -> Result<()> {
         self.keys()?;
         let p = self.put_head(&id).filter(|p| p.entry_type == ENTRY_FOLDER).cloned();
         let p = p.ok_or_else(|| CoreError::Invalid("no such folder".into()))?;
-        let op = self.revision(id, Some(&p), ENTRY_FOLDER, name.to_owned(), String::new(), p.unknown.clone());
+        let op = self.revision(id, Some(&p), ENTRY_FOLDER, name.to_owned(), p.body.clone(), p.unknown.clone());
         self.commit(heap, cipher, op)
     }
 
-    /// Deletes the folder; its notes move to "no folder" in the same commit.
+    /// The links a folder holds: its body, Markdown links only.
+    pub fn set_folder_body(&mut self, heap: &Heap, cipher: &BlockCipher, id: Id, body: &str) -> Result<()> {
+        self.keys()?;
+        let p = self.folder_head(&id)?;
+        if p.body == body {
+            return Ok(());
+        }
+        let op = self.revision(id, Some(&p), ENTRY_FOLDER, p.title.clone(), body.to_owned(), p.unknown.clone());
+        self.commit(heap, cipher, op)
+    }
+
+    /// Deletes the folder; its notes and subfolders move one level up (to the top for a
+    /// top-level folder) in the same commit.
     pub fn delete_folder(&mut self, heap: &Heap, cipher: &BlockCipher, id: Id) -> Result<()> {
         self.keys()?;
         if self.put_head(&id).map(|p| p.entry_type) != Some(ENTRY_FOLDER) {
             return Ok(());
         }
-        let members: Vec<PutOp> = self.heads().into_iter().filter(|p| folder_of(p) == Some(id)).cloned().collect();
+        let up = self.folder_parents().get(&id).copied().flatten();
+        let mut members: Vec<PutOp> = self.heads().into_iter().filter(|p| folder_of(p) == Some(id)).cloned().collect();
+        members.extend(self.folder_children(id));
         let mut ops: Vec<Op> = Vec::new();
         for p in members {
-            let unknown = with_attr(&p.unknown, T_FOLDER, None);
+            let unknown = with_attr(&p.unknown, T_FOLDER, up.map(|u| u.to_vec()));
             ops.push(self.revision(p.entry_id, Some(&p), p.entry_type, p.title.clone(), p.body.clone(), unknown));
         }
         ops.push(self.delete_op(id));
@@ -1180,9 +1286,11 @@ impl Inner {
         }
     }
 
-    /// Links between live entries (not in the trash, target existing), for backlinks and the graph.
+    /// Links between live entries (not in the trash) and folders, target existing, for
+    /// backlinks and the graph. A folder's links are in its body.
     fn note_links(&self) -> Vec<NoteLink> {
-        let live: Vec<&PutOp> = self.heads().into_iter().filter(|p| trashed_ms(p).is_none()).collect();
+        let mut live: Vec<&PutOp> = self.heads().into_iter().filter(|p| trashed_ms(p).is_none()).collect();
+        live.extend(self.state.entries.keys().filter_map(|id| self.put_head(id)).filter(|p| p.entry_type == ENTRY_FOLDER));
         let ids: HashSet<Id> = live.iter().map(|p| p.entry_id).collect();
         let mut out = Vec::new();
         for p in &live {
@@ -1297,26 +1405,54 @@ impl Inner {
         Ok(())
     }
 
-    fn folders(&self) -> Vec<Folder> {
-        let heads = self.heads();
-        let mut folders: Vec<(u32, Folder)> = self
-            .state
+    /// Folders whose stored parent is `id` (whatever the tree shows).
+    fn folder_children(&self, id: Id) -> Vec<PutOp> {
+        self.state
             .entries
             .keys()
-            .filter_map(|id| self.put_head(id))
-            .filter(|p| p.entry_type == ENTRY_FOLDER)
-            .map(|f| {
-                let order = attr(f, T_ORDER).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).unwrap_or(u32::MAX);
-                let folder = Folder {
-                    folder_id: hex(&f.entry_id),
-                    name: f.title.clone(),
-                    note_count: heads.iter().filter(|p| folder_of(p) == Some(f.entry_id) && trashed_ms(p).is_none()).count() as u32,
-                };
-                (order, folder)
-            })
-            .collect();
-        folders.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| x.name.to_lowercase().cmp(&y.name.to_lowercase())));
-        folders.into_iter().map(|(_, f)| f).collect()
+            .filter_map(|e| self.put_head(e))
+            .filter(|p| p.entry_type == ENTRY_FOLDER && folder_of(p) == Some(id))
+            .cloned()
+            .collect()
+    }
+
+    /// The folder tree, depth first: each folder followed by its subfolders, siblings in
+    /// their saved order, then by name.
+    fn folders(&self) -> Vec<Folder> {
+        let parents = self.folder_parents();
+        let mut notes: HashMap<Id, u32> = HashMap::new();
+        for p in self.heads() {
+            let Some(f) = folder_of(p).filter(|f| parents.contains_key(f)) else { continue };
+            if trashed_ms(p).is_none() {
+                *notes.entry(f).or_default() += 1;
+            }
+        }
+        let mut children: HashMap<Option<Id>, Vec<(u32, String, Id)>> = HashMap::new();
+        for (id, parent) in &parents {
+            let Some(f) = self.put_head(id) else { continue };
+            let order = attr(f, T_ORDER).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).unwrap_or(u32::MAX);
+            children.entry(*parent).or_default().push((order, f.title.clone(), *id));
+        }
+        for list in children.values_mut() {
+            list.sort_by(|(a, x, i), (b, y, j)| a.cmp(b).then_with(|| x.to_lowercase().cmp(&y.to_lowercase())).then_with(|| i.cmp(j)));
+        }
+        let mut out = Vec::with_capacity(parents.len());
+        let mut stack: Vec<(Id, u32)> = children.get(&None).map(|l| l.iter().rev().map(|c| (c.2, 0)).collect()).unwrap_or_default();
+        while let Some((id, depth)) = stack.pop() {
+            let parent = parents.get(&id).copied().flatten();
+            out.push(Folder {
+                folder_id: hex(&id),
+                name: self.put_head(&id).map(|p| p.title.clone()).unwrap_or_default(),
+                parent_id: parent.map(|p| hex(&p)),
+                depth,
+                note_count: notes.get(&id).copied().unwrap_or(0),
+                body: self.put_head(&id).map(|p| p.body.clone()).unwrap_or_default(),
+            });
+            if let Some(list) = children.get(&Some(id)) {
+                stack.extend(list.iter().rev().map(|c| (c.2, depth + 1)));
+            }
+        }
+        out
     }
 
     fn summaries(&self) -> Vec<EntrySummary> {
@@ -1482,9 +1618,27 @@ impl Session {
         Ok(inner.folders())
     }
 
-    pub fn create_folder(&self, name: String) -> Result<String> {
+    /// A new folder at the top, or inside `parent_id`.
+    pub fn create_folder(&self, name: String, parent_id: Option<String>) -> Result<String> {
+        let parent = parent_id.as_deref().map(id_arg).transpose()?;
         let heap = guard(&self.shared.heap)?;
-        Ok(hex(&guard(&self.inner)?.create_folder(&heap, &self.shared.cipher, &name)?))
+        Ok(hex(&guard(&self.inner)?.create_folder(&heap, &self.shared.cipher, &name, parent)?))
+    }
+
+    /// Replaces the links a folder holds (Markdown links, see [NoteLink]).
+    pub fn set_folder_body(&self, folder_id: String, body: String) -> Result<()> {
+        let id = id_arg(&folder_id)?;
+        let heap = guard(&self.shared.heap)?;
+        guard(&self.inner)?.set_folder_body(&heap, &self.shared.cipher, id, &body)
+    }
+
+    /// Moves a folder, with everything in it, into `parent_id` (None: to the top). Fails if
+    /// `parent_id` is the folder itself or one of its subfolders.
+    pub fn move_folder(&self, folder_id: String, parent_id: Option<String>) -> Result<()> {
+        let id = id_arg(&folder_id)?;
+        let parent = parent_id.as_deref().map(id_arg).transpose()?;
+        let heap = guard(&self.shared.heap)?;
+        guard(&self.inner)?.move_folder(&heap, &self.shared.cipher, id, parent)
     }
 
     pub fn rename_folder(&self, folder_id: String, name: String) -> Result<()> {
@@ -1493,7 +1647,7 @@ impl Session {
         guard(&self.inner)?.rename_folder(&heap, &self.shared.cipher, id, &name)
     }
 
-    /// Deletes the folder; its notes stay, without a folder.
+    /// Deletes the folder; its notes and subfolders move one level up.
     pub fn delete_folder(&self, folder_id: String) -> Result<()> {
         let id = id_arg(&folder_id)?;
         let heap = guard(&self.shared.heap)?;

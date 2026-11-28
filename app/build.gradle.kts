@@ -12,7 +12,7 @@ plugins {
 // Needs cargo, cargo-ndk and ANDROID_NDK_HOME on the environment (scripts/env.ps1 locally).
 
 val rustDir: File = rootProject.file("core-rs")
-val rustAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+val rustAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
 val rustJniLibs: Provider<Directory> = layout.buildDirectory.dir("rust/jniLibs")
 val uniffiKotlin: Provider<Directory> = layout.buildDirectory.dir("generated/uniffi")
 val cargoTarget: File = System.getenv("CARGO_TARGET_DIR")?.let(::File) ?: rustDir.resolve("target")
@@ -49,7 +49,7 @@ val cargoNdk by tasks.registering(Exec::class) {
     inputs.property("rustflags", rustFlags)
     environment("CARGO_ENCODED_RUSTFLAGS", rustFlags)
     commandLine(
-        listOf(cargo, "ndk", "-P", "26") + rustAbis.flatMap { listOf("-t", it) } +
+        listOf(cargo, "ndk", "-P", "25") + rustAbis.flatMap { listOf("-t", it) } +
             listOf("-o", rustJniLibs.get().asFile.absolutePath, "build", "--release"),
     )
 }
@@ -87,14 +87,16 @@ android {
 
     defaultConfig {
         applicationId = "app.palimpsest"
-        minSdk = 26
+        // Android 7.1. What it lacks (an incognito flag keyboards must honour, a clipboard
+        // closed to background apps) is said in the README.
+        minSdk = 25
         targetSdk = 34
         // Written out, not computed: F-Droid reads them from this file. A release bumps both
         // (1.2.3 -> 10203) and is tagged v<versionName>; release.yml checks that they match.
-        versionCode = 400
-        versionName = "0.4.0"
+        versionCode = 401
+        versionName = "0.4.1"
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            abiFilters += rustAbis
         }
     }
 
@@ -136,6 +138,8 @@ android {
     }
 
     compileOptions {
+        // java.time on Android 7 (it came with 8).
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
@@ -159,6 +163,7 @@ dependencies {
     implementation(libs.jlatexmath)
     implementation(libs.jlatexmath.cyrillic)
 
+    coreLibraryDesugaring(libs.desugar.jdk.libs)
     testImplementation(libs.junit)
 
     implementation(platform(libs.androidx.compose.bom))

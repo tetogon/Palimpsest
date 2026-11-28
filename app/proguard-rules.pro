@@ -14,3 +14,8 @@
 -keep class org.scilab.forge.jlatexmath.** { *; }
 -keep class ru.noties.jlatexmath.** { *; }
 -dontwarn org.scilab.forge.jlatexmath.**
+
+# Line numbers in stack traces, so a crash report can be mapped back to the code (retrace
+# with the mapping of that build). File names are replaced by "SourceFile".
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile

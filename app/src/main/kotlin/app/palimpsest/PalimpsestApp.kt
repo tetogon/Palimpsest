@@ -36,6 +36,7 @@ class PalimpsestApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        CrashLog.install(this)
         repository = VaultRepository(File(filesDir, "data.bin"), File(cacheDir, "transfer"))
         settings = AppSettings(this)
         clipboard = ClipboardGuard(this, settings)

@@ -47,7 +47,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -67,8 +69,6 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.palimpsest.R
-import app.palimpsest.ffi.EntryKind
-import app.palimpsest.ffi.EntrySummary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.cos
@@ -79,20 +79,24 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Entries as dots and their links as lines. Tap a dot to see its links; hold a dot and drag
- * it onto another to link the two, or onto one it is linked with to unlink them.
+ * Entries as dots, folders as squares, and their links as lines. Tap one to see its links;
+ * hold it and drag it onto another to link the two, or onto one it is linked with to unlink
+ * them.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GraphScreen(ui: UiState, vm: AppViewModel) {
     // Entries without links are shown by default: they are what new links are drawn to.
     var showAll by remember { mutableStateOf(true) }
-    var kinds by remember { mutableStateOf(setOf(EntryKind.NOTE, EntryKind.DIARY, EntryKind.TODO)) }
+    var kinds by remember { mutableStateOf(NodeKind.entries.toSet()) }
     var fit by remember { mutableIntStateOf(0) }
+    val context = LocalContext.current
+    val focus = (ui.screen as? Screen.Graph)?.focus
     val linked = remember(ui.links) { ui.links.flatMap { listOf(it.fromId, it.toId) }.toSet() }
-    val nodes = remember(ui.allEntries, linked, showAll, kinds) {
-        ui.allEntries.filter { it.trashedMs == null && it.kind in kinds && (showAll || it.entryId in linked) }
+    val nodes = remember(ui.allEntries, ui.folders, linked, showAll, kinds) {
+        ui.graphNodes(context).filter { it.id == focus || (it.kind in kinds && (showAll || it.id in linked)) }
     }
+    val folderIds = remember(ui.folders) { ui.folders.map { it.folderId }.toSet() }
     // Where each entry was placed, kept across new links so the picture moves, not jumps.
     val placed = remember { HashMap<String, Offset>() }
     Scaffold(
@@ -116,7 +120,12 @@ fun GraphScreen(ui: UiState, vm: AppViewModel) {
                 if (nodes.isEmpty()) {
                     EmptyState(GraphIcon, R.string.graph, R.string.graph_empty)
                 } else {
-                    ForceGraph(nodes, ui.links.map { it.fromId to it.toId }, placed, fit, onOpen = vm::openLinked, onToggle = vm::toggleLink)
+                    ForceGraph(
+                        nodes, ui.links.map { it.fromId to it.toId }, placed, fit,
+                        onOpen = { id -> if (id in folderIds) vm.openFolder(id) else vm.openLinked(id) },
+                        onToggle = vm::toggleLink,
+                        focusId = focus,
+                    )
                 }
             }
         }
@@ -124,14 +133,15 @@ fun GraphScreen(ui: UiState, vm: AppViewModel) {
 }
 
 private val SECTION_LABELS = listOf(
-    EntryKind.NOTE to R.string.section_notes,
-    EntryKind.DIARY to R.string.section_diary,
-    EntryKind.TODO to R.string.section_todo,
+    NodeKind.NOTE to R.string.section_notes,
+    NodeKind.DIARY to R.string.section_diary,
+    NodeKind.TODO to R.string.section_todo,
+    NodeKind.FOLDER to R.string.graph_folders,
 )
 
-/** One chip for the three sections; it opens a list to tick them. At least one stays on. */
+/** One chip for the three sections and folders; it opens a list to tick them. At least one stays on. */
 @Composable
-private fun SectionsMenu(kinds: Set<EntryKind>, onChange: (Set<EntryKind>) -> Unit) {
+private fun SectionsMenu(kinds: Set<NodeKind>, onChange: (Set<NodeKind>) -> Unit) {
     var open by remember { mutableStateOf(false) }
     val names = SECTION_LABELS.map { it.first to stringResource(it.second) }
     val label = if (kinds.size == SECTION_LABELS.size) stringResource(R.string.graph_sections_all)
@@ -161,15 +171,17 @@ private const val K = 90f // preferred distance between linked dots, in dp
 private class Shown(val ids: List<String>, val from: FloatArray, val to: FloatArray)
 
 @Composable
-private fun ForceGraph(
-    nodes: List<EntrySummary>,
+internal fun ForceGraph(
+    nodes: List<GNode>,
     links: List<Pair<String, String>>,
     placed: HashMap<String, Offset>,
     fitRequest: Int,
     onOpen: (String) -> Unit,
     onToggle: (from: String, to: String) -> Unit,
+    /** Picked from the start and brought to the middle of the screen. */
+    focusId: String? = null,
 ) {
-    val ids = nodes.map { it.entryId }
+    val ids = nodes.map { it.id }
     val n = ids.size
     val index = remember(ids) { ids.withIndex().associate { it.value to it.index } }
     val edges = remember(links, index) {
@@ -207,6 +219,16 @@ private fun ForceGraph(
         )
     }
 
+    // Once there is a picture and a canvas: centred on the focus, at a readable scale.
+    var centred by remember { mutableStateOf(focusId == null) }
+    fun centre(target: FloatArray) {
+        val i = focusId?.let { index[it] } ?: return
+        if (centred || canvas == IntSize.Zero || 2 * i + 1 >= target.size) return
+        scale = scale.coerceAtLeast(1.2f)
+        origin = Offset(canvas.width / 2f - target[2 * i] * density * scale, canvas.height / 2f - target[2 * i + 1] * density * scale)
+        centred = true
+    }
+
     // The first picture is computed before it is drawn; later changes (a new link, a filter)
     // move the dots there in a short animation.
     LaunchedEffect(ids, edges) {
@@ -236,16 +258,22 @@ private fun ForceGraph(
             shown = Shown(ids, target, target)
             progress.snapTo(1f)
             fitTo(target)
+            centre(target)
         } else {
             shown = Shown(ids, start, target)
             progress.snapTo(0f)
             progress.animateTo(1f, tween(600, easing = FastOutSlowInEasing))
         }
     }
-    LaunchedEffect(fitRequest, canvas) { shown?.let { fitTo(it.to) } }
+    LaunchedEffect(fitRequest, canvas) {
+        shown?.let {
+            fitTo(it.to)
+            centre(it.to)
+        }
+    }
 
     val haptic = LocalHapticFeedback.current
-    var picked by remember(ids) { mutableStateOf<Int?>(null) }
+    var picked by remember(ids) { mutableStateOf(focusId?.let { index[it] }) }
     // A link being drawn: from which dot, the finger, and the dot under it.
     var linkFrom by remember { mutableStateOf<Int?>(null) }
     var finger by remember { mutableStateOf(Offset.Zero) }
@@ -254,9 +282,8 @@ private fun ForceGraph(
     val measurer = rememberTextMeasurer()
     val scheme = MaterialTheme.colorScheme
     val labelStyle = TextStyle(fontSize = 11.sp, color = scheme.onSurface)
-    val context = LocalContext.current
     val labels = remember(nodes, labelStyle) {
-        nodes.map { measurer.measure(it.displayTitle(context).take(28), labelStyle, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+        nodes.map { measurer.measure(it.title.take(28), labelStyle, maxLines = 1, overflow = TextOverflow.Ellipsis) }
     }
 
     val s = shown
@@ -297,10 +324,11 @@ private fun ForceGraph(
         }
         return best
     }
-    fun colorOf(e: EntrySummary) = when (e.kind) {
-        EntryKind.NOTE -> scheme.primary
-        EntryKind.DIARY -> scheme.tertiary
-        EntryKind.TODO -> scheme.secondary
+    fun colorOf(e: GNode) = when (e.kind) {
+        NodeKind.NOTE -> scheme.primary
+        NodeKind.DIARY -> scheme.tertiary
+        NodeKind.TODO -> scheme.secondary
+        NodeKind.FOLDER -> scheme.onSurfaceVariant
     }
     val unlinking = linkFrom != null && linkTo != null && (linkFrom!! to linkTo!!) in pairs
 
@@ -390,9 +418,19 @@ private fun ForceGraph(
                 val on = lit == null || i in lit || i == linkTo
                 val c = colorOf(nodes[i])
                 val r = radius(i) * sqrt(scale).coerceIn(0.6f, 1.6f)
-                drawCircle(if (on) c else c.copy(alpha = 0.25f), r, screen(i))
-                if (i == focus || i == linkTo) {
-                    drawCircle(if (i == linkTo && unlinking) scheme.error else scheme.onSurface, r + 3 * density, screen(i), style = Stroke(2 * density))
+                val ring = if (i == linkTo && unlinking) scheme.error else scheme.onSurface
+                if (nodes[i].isFolder) {
+                    // A folder is a square with rounded corners, a little larger than a dot.
+                    val half = r * 1.1f
+                    val corner = CornerRadius(half * 0.35f)
+                    drawRoundRect(if (on) c else c.copy(alpha = 0.25f), screen(i) - Offset(half, half), Size(2 * half, 2 * half), corner)
+                    if (i == focus || i == linkTo) {
+                        val out = half + 3 * density
+                        drawRoundRect(ring, screen(i) - Offset(out, out), Size(2 * out, 2 * out), CornerRadius(out * 0.35f), style = Stroke(2 * density))
+                    }
+                } else {
+                    drawCircle(if (on) c else c.copy(alpha = 0.25f), r, screen(i))
+                    if (i == focus || i == linkTo) drawCircle(ring, r + 3 * density, screen(i), style = Stroke(2 * density))
                 }
                 if (on && (scale > 0.7f || degree[i] >= 3 || i == focus || i == linkTo)) {
                     val l = labels[i]
@@ -417,9 +455,9 @@ private fun ForceGraph(
             ) {
                 Text(
                     when {
-                        to == null -> stringResource(R.string.graph_drag_to, nodes[from].displayTitle(context))
-                        unlinking -> stringResource(R.string.graph_unlink_pair, nodes[from].displayTitle(context), nodes[to].displayTitle(context))
-                        else -> stringResource(R.string.graph_link_pair, nodes[from].displayTitle(context), nodes[to].displayTitle(context))
+                        to == null -> stringResource(R.string.graph_drag_to, nodes[from].title)
+                        unlinking -> stringResource(R.string.graph_unlink_pair, nodes[from].title, nodes[to].title)
+                        else -> stringResource(R.string.graph_link_pair, nodes[from].title, nodes[to].title)
                     },
                     style = MaterialTheme.typography.labelLarge,
                     color = when {
@@ -444,14 +482,14 @@ private fun ForceGraph(
             ) {
                 Row(Modifier.padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text(e.displayTitle(context), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(e.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         Text(
                             pluralStringResource(R.plurals.links_count, degree[card], degree[card]),
                             style = MaterialTheme.typography.labelMedium,
                             color = scheme.onSurfaceVariant,
                         )
                     }
-                    Button(onClick = { onOpen(e.entryId) }) { Text(stringResource(R.string.open)) }
+                    Button(onClick = { onOpen(e.id) }) { Text(stringResource(R.string.open)) }
                 }
             }
         } else if (linkFrom == null) {

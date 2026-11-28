@@ -14,7 +14,13 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.zIndex
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
@@ -30,6 +36,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.snapshotFlow
@@ -46,6 +53,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Done
@@ -59,7 +67,6 @@ import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -92,6 +99,7 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.palimpsest.AppSettings
@@ -146,12 +154,22 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
     val picker = rememberPicker(ui.selection, vm::openEntry, vm::toggleSelect)
     var dialog by remember { mutableStateOf<HomeDialog?>(null) }
     var editFolder by remember { mutableStateOf<Folder?>(null) }
+    var movingFolder by remember { mutableStateOf<Folder?>(null) }
     val snackbar = remember { SnackbarHostState() }
     val context = LocalContext.current
     var calendarDay by remember { mutableStateOf(java.time.LocalDate.now()) }
     // The tag list stays folded away until the tag button opens it.
     var tagsOpen by remember { mutableStateOf(false) }
     var editTag by remember { mutableStateOf<app.palimpsest.ffi.TagCount?>(null) }
+    // The plus: on notes it offers a note or a folder; on to-dos a tap opens a quick line
+    // at the bottom and a long press a whole new task.
+    var plusMenu by remember { mutableStateOf(false) }
+    var quickTask by remember { mutableStateOf(false) }
+    LaunchedEffect(ui.section) { quickTask = false }
+    BackHandler(enabled = quickTask) { quickTask = false }
+    // Back in a folder goes one level up, as in a file manager.
+    val openFolder = ui.folders.firstOrNull { it.folderId == ui.folderFilter }
+    BackHandler(enabled = openFolder != null && ui.section == EntryKind.NOTE) { vm.setFolderFilter(openFolder?.parentId) }
     BackHandler(enabled = picker.active, onBack = vm::clearSelection)
 
     LaunchedEffect(ui.justTrashed) {
@@ -188,7 +206,9 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
             }
         },
         bottomBar = {
-            NavigationBar {
+            if (quickTask && ui.section == EntryKind.TODO) {
+                QuickTaskBar(onAdd = vm::quickAddTodo, onClose = { quickTask = false })
+            } else NavigationBar {
                 for (s in SECTIONS) {
                     NavigationBarItem(
                         selected = ui.section == s.kind,
@@ -200,12 +220,34 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
             }
         },
         floatingActionButton = {
-            if (!picker.active) {
-                FloatingActionButton(onClick = {
-                    val onDay = ui.section == EntryKind.DIARY && ui.appSettings.diaryCalendar
-                    vm.newEntry(ui.section, if (onDay) calendarDay else null)
-                }) {
-                    Icon(Icons.Filled.Add, stringResource(R.string.new_entry))
+            if (!picker.active && !quickTask) {
+                Box {
+                    PlusButton(
+                        onClick = {
+                            when (ui.section) {
+                                EntryKind.NOTE -> plusMenu = true
+                                EntryKind.TODO -> quickTask = true
+                                EntryKind.DIARY -> vm.newEntry(EntryKind.DIARY, if (ui.appSettings.diaryCalendar) calendarDay else null)
+                            }
+                        },
+                        onLongClick = when (ui.section) {
+                            EntryKind.NOTE -> { { vm.newEntry(EntryKind.NOTE) } }
+                            EntryKind.TODO -> { { vm.newEntry(EntryKind.TODO) } }
+                            EntryKind.DIARY -> null
+                        },
+                    )
+                    DropdownMenu(expanded = plusMenu, onDismissRequest = { plusMenu = false }) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.plus_note)) },
+                            leadingIcon = { Icon(Icons.Filled.Edit, null) },
+                            onClick = { plusMenu = false; vm.newEntry(EntryKind.NOTE) },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.plus_folder)) },
+                            leadingIcon = { Icon(FolderIcon, null) },
+                            onClick = { plusMenu = false; dialog = HomeDialog.NEW_FOLDER },
+                        )
+                    }
                 }
             }
         },
@@ -240,6 +282,7 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
                             onNew = { dialog = HomeDialog.NEW_FOLDER }, onEdit = { editFolder = it },
                             onReorder = vm::reorderFolders,
                         )
+                        FolderPath(ui.folders.path(ui.folderFilter), vm::setFolderFilter)
                     }
                     val calendar = kind == EntryKind.DIARY && ui.appSettings.diaryCalendar
                     if (kind == EntryKind.DIARY) {
@@ -251,10 +294,16 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
                     Box(Modifier.weight(1f)) {
                         when {
                             pageItems.isEmpty() && ui.query.isNotBlank() -> EmptyState(Icons.Filled.Search, R.string.no_results, null)
-                            kind == EntryKind.NOTE -> NotesGrid(pageItems, picker, vm::thumbnail)
+                            kind == EntryKind.NOTE -> NotesGrid(
+                                pageItems, picker, vm::thumbnail,
+                                folders = if (ui.folderFilter != null && ui.query.isBlank()) ui.folders.filter { it.parentId == ui.folderFilter } else emptyList(),
+                                allFolders = ui.folders,
+                                onOpenFolder = vm::setFolderFilter,
+                                onEditFolder = { editFolder = it },
+                            )
                             calendar -> DiaryCalendar(pageItems, picker, calendarDay, { calendarDay = it }, onWrite = { vm.newEntry(EntryKind.DIARY, it) })
                             kind == EntryKind.DIARY -> DiaryTimeline(pageItems, picker)
-                            else -> TodoList(pageItems, picker, vm::setDone, vm::quickAddTodo)
+                            else -> TodoList(pageItems, picker, vm::setDone, follow = quickTask)
                         }
                     }
                 }
@@ -284,7 +333,18 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
             f,
             onRename = { vm.renameFolder(f.folderId, it); editFolder = null },
             onDelete = { vm.deleteFolder(f.folderId); editFolder = null },
+            onMove = { movingFolder = f; editFolder = null },
             onDismiss = { editFolder = null },
+        )
+    }
+    movingFolder?.let { f ->
+        FolderPickerDialog(
+            ui.folders, current = f.parentId,
+            onPick = { vm.moveFolder(f.folderId, it); movingFolder = null },
+            onDismiss = { movingFolder = null },
+            exclude = ui.folders.subtree(f.folderId),
+            title = R.string.move_folder,
+            none = R.string.top_level,
         )
     }
 }
@@ -407,18 +467,21 @@ internal fun PickedBadge(modifier: Modifier = Modifier) {
 // ---- Folders -------------------------------------------------------------------------------
 
 /**
- * Folder chips. Long press and drag moves a folder along the row; long press without moving
- * opens it for renaming.
+ * Chips of the top-level folders; the one holding the open folder is selected. Folders inside
+ * are cards in the grid. Long press and drag moves a folder along the row; long press without
+ * moving opens it for renaming, moving or deleting.
  */
 @Composable
 private fun FolderRow(
-    folders: List<Folder>,
+    all: List<Folder>,
     current: String?,
     onSelect: (String?) -> Unit,
     onNew: () -> Unit,
     onEdit: (Folder) -> Unit,
     onReorder: (List<String>) -> Unit,
 ) {
+    val folders = remember(all) { all.filter { it.parentId == null } }
+    val top = all.path(current).firstOrNull()?.folderId
     // One state for the whole life of the row: a drag's handler must keep seeing it after a
     // swap. It follows the folders from outside whenever no drag is going on.
     var order by remember { mutableStateOf(folders) }
@@ -496,16 +559,75 @@ private fun FolderRow(
                             )
                         },
                 ) {
-                    Chip(
-                        if (f.noteCount > 0u) "${f.name}  ${f.noteCount}" else f.name,
-                        current == f.folderId,
-                        icon = FolderIcon,
-                        onClick = null,
-                    )
+                    Chip(folderLabel(f), top == f.folderId, icon = FolderIcon, onClick = null)
                 }
             }
         }
         Chip(stringResource(R.string.new_folder), false, icon = Icons.Filled.Add, onClick = onNew)
+    }
+}
+
+private fun folderLabel(f: Folder) = if (f.noteCount > 0u) "${f.name}  ${f.noteCount}" else f.name
+
+/** Where the open folder is, once it is below the top level: each step opens that folder. */
+@Composable
+private fun FolderPath(path: List<Folder>, onSelect: (String?) -> Unit) {
+    if (path.size < 2) return
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        path.forEachIndexed { i, f ->
+            val last = i == path.lastIndex
+            if (i > 0) Text("›", Modifier.padding(horizontal = 4.dp), color = MaterialTheme.colorScheme.outline)
+            Text(
+                f.name,
+                style = MaterialTheme.typography.labelLarge,
+                color = if (last) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
+                fontWeight = if (last) FontWeight.SemiBold else null,
+                maxLines = 1,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .let { if (last) it else it.clickable { onSelect(f.folderId) } }
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
+            )
+        }
+    }
+}
+
+/** A folder inside the open one: tap opens it, long press renames, moves or deletes it. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FolderCard(f: Folder, subfolders: Int, onOpen: () -> Unit, onEdit: () -> Unit) {
+    val shape = RoundedCornerShape(16.dp)
+    val haptic = LocalHapticFeedback.current
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        shape = shape,
+        color = colors.surfaceContainerLow,
+        border = BorderStroke(1.dp, colors.outlineVariant),
+        modifier = Modifier.clip(shape).combinedClickable(
+            onClick = onOpen,
+            onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); onEdit() },
+        ),
+    ) {
+        Column(Modifier.fillMaxWidth().padding(14.dp)) {
+            Icon(FolderIcon, null, Modifier.size(32.dp), tint = colors.primary)
+            Spacer(Modifier.height(10.dp))
+            Text(f.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(4.dp))
+            val res = LocalContext.current.resources
+            val parts = listOfNotNull(
+                f.noteCount.toInt().takeIf { it > 0 }?.let { res.getQuantityString(R.plurals.notes_count, it, it) },
+                subfolders.takeIf { it > 0 }?.let { res.getQuantityString(R.plurals.folders_count, it, it) },
+            )
+            Text(
+                parts.joinToString(" · ").ifEmpty { stringResource(R.string.folder_empty) },
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.onSurfaceVariant.copy(alpha = 0.8f),
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -535,8 +657,16 @@ private fun Chip(label: String, selected: Boolean, icon: ImageVector? = null, on
 // ---- Notes: staggered grid of cards, pinned first ------------------------------------------
 
 @Composable
-private fun NotesGrid(items: List<EntrySummary>, picker: Picker, loadThumb: suspend (String) -> android.graphics.Bitmap?) {
-    if (items.isEmpty()) return EmptyState(Icons.AutoMirrored.Filled.List, R.string.empty_notes, R.string.empty_notes_hint)
+private fun NotesGrid(
+    items: List<EntrySummary>,
+    picker: Picker,
+    loadThumb: suspend (String) -> android.graphics.Bitmap?,
+    folders: List<Folder> = emptyList(),
+    allFolders: List<Folder> = emptyList(),
+    onOpenFolder: (String) -> Unit = {},
+    onEditFolder: (Folder) -> Unit = {},
+) {
+    if (items.isEmpty() && folders.isEmpty()) return EmptyState(Icons.AutoMirrored.Filled.List, R.string.empty_notes, R.string.empty_notes_hint)
     val pinned = items.filter { it.pinned }
     val others = items.filter { !it.pinned }
     LazyVerticalStaggeredGrid(
@@ -545,6 +675,9 @@ private fun NotesGrid(items: List<EntrySummary>, picker: Picker, loadThumb: susp
         verticalItemSpacing = 10.dp,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        items(folders, key = { "f-" + it.folderId }) { f ->
+            FolderCard(f, allFolders.count { it.parentId == f.folderId }, onOpen = { onOpenFolder(f.folderId) }, onEdit = { onEditFolder(f) })
+        }
         if (pinned.isNotEmpty()) {
             item(key = "h-pinned", span = StaggeredGridItemSpan.FullLine) { GridHeader(R.string.pinned) }
             items(pinned, key = { it.entryId }) { e -> NoteCard(e, picker, loadThumb) }
@@ -715,35 +848,22 @@ private fun TodoList(
     items: List<EntrySummary>,
     picker: Picker,
     onSetDone: (String, Boolean) -> Unit,
-    onQuickAdd: (String) -> Unit,
+    /** Tasks are being added from the quick line: the list scrolls to each new one. */
+    follow: Boolean = false,
 ) {
-    var text by remember { mutableStateOf("") }
-    val add = {
-        onQuickAdd(text)
-        text = ""
-    }
     val open = items.filter { !it.done }
     val done = items.filter { it.done }
-    LazyColumn(contentPadding = PaddingValues(start = 8.dp, end = 8.dp, bottom = 96.dp)) {
-        if (!picker.active) {
-            item(key = "add") {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth().padding(8.dp),
-                ) {
-                    Row(Modifier.padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        SecureTextField(
-                            text, { text = it }, stringResource(R.string.new_task_hint), Modifier.weight(1f),
-                            plain = true, onDone = add,
-                        )
-                        IconButton(onClick = add, enabled = text.isNotBlank()) {
-                            Icon(Icons.Filled.Add, stringResource(R.string.add))
-                        }
-                    }
-                }
-            }
-        }
+    val list = rememberLazyListState()
+    val known = remember { HashSet<String>() }
+    val seen = remember { mutableStateOf(false) }
+    LaunchedEffect(items.map { it.entryId }) {
+        val fresh = open.indexOfFirst { it.entryId !in known }
+        val first = !seen.value
+        known.addAll(items.map { it.entryId })
+        seen.value = true
+        if (follow && !first && fresh >= 0) list.animateScrollToItem(fresh)
+    }
+    LazyColumn(state = list, contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 96.dp)) {
         if (items.isEmpty()) {
             item(key = "empty") {
                 Box(Modifier.fillMaxWidth().height(320.dp)) {
@@ -751,7 +871,7 @@ private fun TodoList(
                 }
             }
         }
-        items(open, key = { it.entryId }) { e -> TodoRow(e, picker, onSetDone) }
+        items(open, key = { it.entryId }) { e -> Box(Modifier.animateItem()) { TodoRow(e, picker, onSetDone) } }
         if (done.isNotEmpty()) {
             item(key = "done-header") {
                 Text(
@@ -761,7 +881,61 @@ private fun TodoList(
                     modifier = Modifier.padding(start = 16.dp, top = 20.dp, bottom = 4.dp),
                 )
             }
-            items(done, key = { it.entryId }) { e -> TodoRow(e, picker, onSetDone) }
+            items(done, key = { it.entryId }) { e -> Box(Modifier.animateItem()) { TodoRow(e, picker, onSetDone) } }
+        }
+    }
+}
+
+/**
+ * The plus at the bottom right. A long press does the longer thing (a whole new note or
+ * task); a tap the quick one.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun PlusButton(onClick: () -> Unit, onLongClick: (() -> Unit)?) {
+    val haptic = LocalHapticFeedback.current
+    val shape = RoundedCornerShape(16.dp)
+    Surface(
+        shape = shape,
+        color = MaterialTheme.colorScheme.primaryContainer,
+        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        shadowElevation = 6.dp,
+        modifier = Modifier.size(56.dp),
+    ) {
+        Box(
+            Modifier.fillMaxSize().combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick?.let { f -> { haptic.performHapticFeedback(HapticFeedbackType.LongPress); f() } },
+            ),
+            contentAlignment = Alignment.Center,
+        ) { Icon(Icons.Filled.Add, stringResource(R.string.new_entry)) }
+    }
+}
+
+/** A line above the keyboard for tasks one after another: Enter adds and keeps it open. */
+@Composable
+private fun QuickTaskBar(onAdd: (String) -> Unit, onClose: () -> Unit) {
+    var text by remember { mutableStateOf("") }
+    val add = {
+        if (text.isNotBlank()) onAdd(text)
+        text = ""
+    }
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        tonalElevation = 3.dp,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            Modifier.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)).padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onClose) { Icon(Icons.Filled.Close, stringResource(R.string.close)) }
+            Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.weight(1f)) {
+                Box(Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
+                    SecureTextField(text, { text = it }, stringResource(R.string.new_task_hint), Modifier.fillMaxWidth(), plain = true, autoFocus = true, onDone = add)
+                }
+            }
+            IconButton(onClick = add, enabled = text.isNotBlank()) { Icon(Icons.Filled.Add, stringResource(R.string.add)) }
         }
     }
 }
@@ -839,19 +1013,32 @@ internal fun ColorDialog(current: Int?, onPick: (Int) -> Unit, onDismiss: () -> 
 @OptIn(ExperimentalFoundationApi::class)
 private fun Modifier.combinedClickableOnce(onClick: () -> Unit) = combinedClickable(onClick = onClick)
 
-/** "No folder" plus every folder. `current` null = several notes, nothing ticked. */
+/**
+ * [none] ("no folder") plus the folder tree, indented, without [exclude]. `current` null =
+ * several notes, nothing ticked.
+ */
 @Composable
-internal fun FolderPickerDialog(folders: List<Folder>, current: String?, onPick: (String?) -> Unit, onDismiss: () -> Unit) {
+internal fun FolderPickerDialog(
+    folders: List<Folder>,
+    current: String?,
+    onPick: (String?) -> Unit,
+    onDismiss: () -> Unit,
+    exclude: Set<String> = emptySet(),
+    title: Int = R.string.move_to_folder,
+    none: Int = R.string.no_folder,
+) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.move_to_folder)) },
+        title = { Text(stringResource(title)) },
         text = {
             LazyColumn {
                 item {
-                    PickRow(stringResource(R.string.no_folder), null, selected = false) { onPick(null) }
+                    PickRow(stringResource(none), null, selected = false) { onPick(null) }
                 }
-                items(folders, key = { it.folderId }) { f ->
-                    PickRow(f.name, FolderIcon, selected = f.folderId == current) { onPick(f.folderId) }
+                items(folders.filter { it.folderId !in exclude }, key = { it.folderId }) { f ->
+                    Box(Modifier.padding(start = (16 * minOf(f.depth.toInt(), 6)).dp)) {
+                        PickRow(f.name, FolderIcon, selected = f.folderId == current) { onPick(f.folderId) }
+                    }
                 }
             }
         },
@@ -896,7 +1083,7 @@ private fun NameDialog(title: Int, initial: String, onDone: (String) -> Unit, on
 }
 
 @Composable
-private fun FolderEditDialog(folder: Folder, onRename: (String) -> Unit, onDelete: () -> Unit, onDismiss: () -> Unit) {
+private fun FolderEditDialog(folder: Folder, onRename: (String) -> Unit, onDelete: () -> Unit, onMove: () -> Unit, onDismiss: () -> Unit) {
     var name by remember { mutableStateOf(folder.name) }
     var confirmDelete by remember { mutableStateOf(false) }
     if (confirmDelete) {
@@ -913,9 +1100,17 @@ private fun FolderEditDialog(folder: Folder, onRename: (String) -> Unit, onDelet
         icon = { Icon(FolderIcon, null) },
         title = { Text(stringResource(R.string.folder)) },
         text = {
-            Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                    SecureTextField(name, { name = it }, stringResource(R.string.folder_name), Modifier.fillMaxWidth(), plain = true)
+            Column {
+                Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                    Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                        SecureTextField(name, { name = it }, stringResource(R.string.folder_name), Modifier.fillMaxWidth(), plain = true)
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                TextButton(onClick = onMove) {
+                    Icon(FolderIcon, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.move_folder))
                 }
             }
         },

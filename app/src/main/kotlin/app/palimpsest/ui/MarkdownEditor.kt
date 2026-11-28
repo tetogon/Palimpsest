@@ -351,13 +351,12 @@ class MdController {
     }
 
     /**
-     * A link to another entry, `[title](note:<id>)`, at the cursor. With [afterBrackets] the
-     * `[[` just typed is replaced.
+     * A link to another entry, `[title](note:<id>)`, or to a folder, `[name](folder:<id>)`, at
+     * the cursor. With [afterBrackets] the `[[` just typed is replaced.
      */
-    fun noteLink(title: String, id: String, afterBrackets: Boolean) = edit { text, s, e ->
+    fun noteLink(title: String, id: String, afterBrackets: Boolean, folder: Boolean = false) = edit { text, s, e ->
         val start = if (afterBrackets && s >= 2 && text.substring(s - 2, s) == "[[") s - 2 else s
-        val label = title.replace(Regex("""[\[\]\n]"""), " ").trim().ifEmpty { "…" }
-        val link = "[$label](note:$id)"
+        val link = Links.link(title, folder, id)
         text.replace(start, e, link)
         view?.setSelection((start + link.length).coerceAtMost(text.length))
     }
@@ -597,8 +596,8 @@ fun MarkdownEditField(
             MarkdownEditText(context).apply {
                 ref[0] = this
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-                imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+                imeOptions = context.incognitoFlag()
+                noAutofill()
                 gravity = Gravity.TOP or Gravity.START
                 typeface = Typeface.SERIF
                 textSize = textSizeSp

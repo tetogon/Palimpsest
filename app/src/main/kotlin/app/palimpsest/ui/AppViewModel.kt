@@ -65,7 +65,8 @@ data class LargeMerge(val uri: Uri?, val blocks: UInt)
 /** Where Back goes from an entry opened through a link. */
 sealed interface Back {
     data class Entry(val id: String, val then: Back?) : Back
-    data object Graph : Back
+    /** The graph as it was left: what it was centred on, and where its own Back leads. */
+    data class Graph(val focus: String? = null, val then: Back? = null) : Back
 }
 
 sealed interface Screen {
@@ -77,7 +78,8 @@ sealed interface Screen {
      * where Back leads: the entry or the graph a link was followed from.
      */
     data class Editor(val draft: Draft, val visit: Long = Doc.key(), val back: Back? = null) : Screen
-    data object Graph : Screen
+    /** [focus]: the entry it opens on, picked; [back]: where Back leads (the list if null). */
+    data class Graph(val focus: String? = null, val back: Back? = null) : Screen
     data object Settings : Screen
     data object Trash : Screen
 
@@ -133,7 +135,25 @@ data class UiState(
     val cropping: Bitmap? = null,
 )
 
-/** What the home screen shows: current section and folder, not trashed, sorted. */
+/** [id] and every folder below it. The list is the tree depth first, so they follow [id]. */
+fun List<Folder>.subtree(id: String): Set<String> {
+    val i = indexOfFirst { it.folderId == id }
+    if (i < 0) return emptySet()
+    val depth = this[i].depth
+    val below = drop(i + 1).takeWhile { it.depth > depth }
+    return setOf(id) + below.map { it.folderId }
+}
+
+/** The folders from the top down to [id], [id] last; empty for none. */
+fun List<Folder>.path(id: String?): List<Folder> {
+    val byId = associateBy { it.folderId }
+    return generateSequence(id?.let(byId::get)) { f -> f.parentId?.let(byId::get) }.take(size).toList().asReversed()
+}
+
+/**
+ * What the home screen shows: current section and folder, not trashed, sorted. In a folder,
+ * only the notes right in it: its subfolders are shown as cards.
+ */
 fun UiState.visible(): List<EntrySummary> {
     val list = entries.filter {
         it.kind == section && it.trashedMs == null &&
@@ -250,7 +270,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val session = repo.session.value ?: return@work
         val back = when (val s = _ui.value.screen) {
             is Screen.Editor -> s.draft.entryId?.let { Back.Entry(it, s.back) } ?: s.back
-            Screen.Graph -> Back.Graph
+            is Screen.Graph -> Back.Graph(s.focus, s.back)
             else -> null
         }
         saveDraft(session)
@@ -261,10 +281,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun openGraph() = work {
         val session = repo.session.value ?: return@work
         refresh(session)
-        _ui.update { it.copy(screen = Screen.Graph, links = session.noteLinks(), selection = emptySet()) }
+        _ui.update { it.copy(screen = Screen.Graph(), links = session.noteLinks(), selection = emptySet()) }
     }
 
-    fun closeGraph() = _ui.update { it.copy(screen = Screen.EntryList) }
+    /** From the entry being edited: the whole graph, on this entry; Back returns to it. */
+    fun openGraphHere() = work {
+        withMain { stopVoice() }
+        val session = repo.session.value ?: return@work
+        saveDraft(session)
+        val editor = _ui.value.screen as? Screen.Editor ?: return@work
+        val id = draft()?.entryId ?: return@work
+        refresh(session)
+        _ui.update { it.copy(screen = Screen.Graph(focus = id, back = Back.Entry(id, editor.back)), links = session.noteLinks()) }
+    }
+
+    fun closeGraph() = work {
+        val session = repo.session.value ?: return@work
+        val back = (_ui.value.screen as? Screen.Graph)?.back
+        refresh(session)
+        if (back is Back.Entry && session.entry(back.id) != null) open(session, back.id, back.then)
+        else _ui.update { it.copy(screen = Screen.EntryList) }
+    }
 
     /**
      * From the graph: links [fromId] to [toId] (at the end of its text), or, if the two are
@@ -279,27 +316,74 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (forward) unlink(session, fromId, toId)
             if (backward) unlink(session, toId, fromId)
         } else {
-            val from = session.entry(fromId) ?: return@quiet
-            val to = _ui.value.allEntries.firstOrNull { it.entryId == toId } ?: return@quiet
-            val label = to.title.ifBlank { previewPlain(to.preview.lineSequence().firstOrNull().orEmpty()) }
-                .replace(Regex("""[\[\]\n]"""), " ").trim().ifEmpty { "…" }
-            val body = from.body.trimEnd().let { if (it.isEmpty()) "" else "$it\n\n" } + "[$label](note:$toId)"
-            session.save(fromId, from.kind, from.folderId, from.title, body)
+            link(session, fromId, toId)
         }
         refresh(session)
         _ui.update { it.copy(links = session.noteLinks()) }
     }
 
+    /** From the links of the entry being edited: [fromId] (an entry or a folder) links to it. */
+    fun linkHere(fromId: String) = work {
+        val session = repo.session.value ?: return@work
+        saveDraft(session)
+        val here = draft()?.entryId ?: return@work
+        if (fromId != here) link(session, fromId, here)
+        refresh(session)
+        _ui.update { it.copy(links = session.noteLinks()) }
+    }
+
+    /** From the links of the entry being edited: [fromId] stops linking to it. */
+    fun unlinkHere(fromId: String) = work {
+        val session = repo.session.value ?: return@work
+        val here = draft()?.entryId ?: return@work
+        unlink(session, fromId, here)
+        refresh(session)
+        _ui.update { it.copy(links = session.noteLinks()) }
+    }
+
+    /** How a link to [id] reads: the entry's title or the folder's name. */
+    private fun linkLabel(id: String): String? {
+        val s = _ui.value
+        s.folders.firstOrNull { it.folderId == id }?.let { return it.name }
+        val e = s.allEntries.firstOrNull { it.entryId == id } ?: return null
+        return e.title.ifBlank { previewPlain(e.preview.lineSequence().firstOrNull().orEmpty()) }
+    }
+
+    /** Adds a link to [toId] at the end of [fromId]'s text; a folder keeps it in its own body. */
+    private fun link(session: Session, fromId: String, toId: String) {
+        val label = linkLabel(toId) ?: return
+        val toFolder = _ui.value.folders.any { it.folderId == toId }
+        val folder = session.folders().firstOrNull { it.folderId == fromId }
+        if (folder != null) {
+            session.setFolderBody(fromId, Links.append(folder.body, label, toFolder, toId))
+        } else {
+            val from = session.entry(fromId) ?: return
+            session.save(fromId, from.kind, from.folderId, from.title, Links.append(from.body, label, toFolder, toId))
+        }
+    }
+
     /** A link alone on its line goes with the line; inside text it leaves its words. */
     private fun unlink(session: Session, fromId: String, toId: String) {
+        val folder = session.folders().firstOrNull { it.folderId == fromId }
+        if (folder != null) {
+            val body = Links.remove(folder.body, toId)
+            if (body != folder.body) session.setFolderBody(fromId, body)
+            return
+        }
         val e = session.entry(fromId) ?: return
-        val link = Regex("""\[([^\]\n]*)]\(note:$toId\)""")
-        val body = e.body.split('\n')
-            .filterNot { link.matches(it.trim()) }
-            .joinToString("\n") { link.replace(it) { m -> m.groupValues[1] } }
-            .replace(Regex("""\n{3,}"""), "\n\n")
-            .trimEnd()
+        val body = Links.remove(e.body, toId)
         if (body != e.body) session.save(fromId, e.kind, e.folderId, e.title, body)
+    }
+
+    /** From a link or the graph: the notes section, in that folder. */
+    fun openFolder(id: String) = work {
+        withMain { stopVoice() }
+        val session = repo.session.value ?: return@work
+        saveDraft(session)
+        _ui.update {
+            it.copy(screen = Screen.EntryList, section = EntryKind.NOTE, folderFilter = id, query = "", selection = emptySet())
+        }
+        refresh(session)
     }
 
     private fun open(session: Session, id: String, back: Back? = null) {
@@ -387,7 +471,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (name.isBlank()) return
         quiet {
             val session = repo.session.value ?: return@quiet
-            val id = session.createFolder(name.trim())
+            val id = session.createFolder(name.trim(), _ui.value.folderFilter)
             _ui.update { it.copy(folderFilter = id) }
             refresh(session)
         }
@@ -402,8 +486,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** [ids]: folders that share one parent, in their new order. */
     fun reorderFolders(ids: List<String>) {
-        _ui.update { s -> s.copy(folders = ids.mapNotNull { id -> s.folders.firstOrNull { it.folderId == id } }) }
         quiet {
             val session = repo.session.value ?: return@quiet
             session.reorderFolders(ids)
@@ -411,10 +495,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Moves a folder, with everything in it, into [parentId] (null: to the top). */
+    fun moveFolder(id: String, parentId: String?) = quiet {
+        val session = repo.session.value ?: return@quiet
+        session.moveFolder(id, parentId)
+        refresh(session)
+    }
+
+    /** Its notes and subfolders move one level up; so does the view if it was in there. */
     fun deleteFolder(id: String) = quiet {
         val session = repo.session.value ?: return@quiet
+        val parent = _ui.value.folders.firstOrNull { it.folderId == id }?.parentId
         session.deleteFolder(id)
-        _ui.update { if (it.folderFilter == id) it.copy(folderFilter = null) else it }
+        _ui.update { if (it.folderFilter == id) it.copy(folderFilter = parent) else it }
         refresh(session)
     }
 
@@ -672,9 +765,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 refresh(session)
                 if (session.entry(back.id) != null) open(session, back.id, back.then) else showList(session)
             }
-            Back.Graph -> {
+            is Back.Graph -> {
                 refresh(session)
-                _ui.update { it.copy(screen = Screen.Graph, links = session.noteLinks()) }
+                _ui.update { it.copy(screen = Screen.Graph(back.focus, back.then), links = session.noteLinks()) }
             }
             null -> showList(session)
         }

@@ -141,8 +141,8 @@ private fun CellField(
                 ref[0] = this
                 setSingleLine(true)
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-                imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or EditorInfo.IME_ACTION_NEXT
-                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+                imeOptions = context.incognitoFlag() or EditorInfo.IME_ACTION_NEXT
+                noAutofill()
                 background = null
                 setPadding(0, 0, 0, 0)
                 textSize = CELL_TEXT_SP

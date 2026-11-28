@@ -35,6 +35,7 @@
     <string name="task_hint">Задача</string>
     <string name="task_body_hint">Подробности</string>
     <string name="edited_at">Изменено %s</string>
+    <string name="old_android_keyboard">На Android 7 клавиатура может запоминать слова из ваших записей: возьмите клавиатуру со своим режимом инкогнито или с выключенным обучением. Буфер обмена здесь читает любое приложение, так что копирование лучше выключить в настройках.</string>
     <string name="unlock_subtitle">Введите пароль хранилища</string>
     <string name="vault_settings">Это хранилище</string>
     <string name="purge_hint_short">Старые версии хранятся зашифрованными, пока вы их не сотрёте; безопаснее против сравнения двух копий файла</string>
@@ -102,7 +103,22 @@
     <string name="new_folder">Новая папка</string>
     <string name="folder_name">Название папки</string>
     <string name="delete_folder">Удалить папку</string>
-    <string name="delete_folder_confirm">Удалить папку «%s»? Заметки из неё останутся, без папки.</string>
+    <string name="delete_folder_confirm">Удалить папку «%s»? Заметки и папки из неё останутся, уровнем выше.</string>
+    <string name="move_folder">Переместить папку</string>
+    <string name="folder_empty">Пусто</string>
+    <plurals name="notes_count">
+        <item quantity="one">%d заметка</item>
+        <item quantity="few">%d заметки</item>
+        <item quantity="many">%d заметок</item>
+        <item quantity="other">%d заметки</item>
+    </plurals>
+    <plurals name="folders_count">
+        <item quantity="one">%d папка</item>
+        <item quantity="few">%d папки</item>
+        <item quantity="many">%d папок</item>
+        <item quantity="other">%d папки</item>
+    </plurals>
+    <string name="top_level">Верхний уровень</string>
     <string name="save">Сохранить</string>
     <string name="sort">Сортировка</string>
     <string name="sort_updated">По изменению</string>
@@ -150,6 +166,10 @@
     <string name="body">Пишите…</string>
     <string name="back">Назад</string>
     <string name="delete">Удалить</string>
+    <string name="copy">Скопировать</string>
+    <string name="crash_report">Отчёт о сбое</string>
+    <string name="crash_report_hint">В прошлый раз приложение упало. Скопируйте отчёт в issue</string>
+    <string name="crash_report_explain">Только ошибка и места в коде, где она случилась: ни записей, ни паролей, ни названия устройства. Хранится на этом телефоне, пока вы его не удалите.</string>
     <string name="delete_confirm">Удалить запись навсегда?</string>
     <string name="cancel">Отмена</string>
     <string name="conflict">Эту запись правили на другом устройстве, есть вторая версия.</string>
@@ -352,4 +372,23 @@
     <string name="tags_hint">Нажмите — фильтр, удерживайте — переименовать или удалить</string>
     <string name="tag_rename_hint">Переименуется во всех записях. Если такой тег уже есть, теги сольются.</string>
     <string name="tag_delete_confirm">Убрать #%1$s из записей (%2$d)? Сами записи останутся.</string>
+    <string name="plus_note">Заметка</string>
+    <string name="plus_folder">Папка</string>
+    <string name="links_title">Ссылки</string>
+    <string name="links_list">Список</string>
+    <string name="links_graph">Граф</string>
+    <string name="links_out">Ссылается на (%d)</string>
+    <string name="links_in">Ссылаются сюда (%d)</string>
+    <string name="links_add_out">Сослаться на…</string>
+    <string name="links_add_in">Сослаться сюда из…</string>
+    <string name="links_none_out">Эта запись пока ни на что не ссылается.</string>
+    <string name="links_none_in">Сюда пока ничего не ссылается.</string>
+    <string name="remove_link">Убрать ссылку</string>
+    <string name="graph_folders">Папки</string>
+    <string name="links_open_graph">Открыть в графе</string>
+    <string name="incognito_keyboard">Клавиатура инкогнито</string>
+    <string name="incognito_keyboard_hint">Просит клавиатуру не учиться на том, что вы печатаете. Поля паролей всегда остаются инкогнито.</string>
+    <string name="incognito_off_title">Выключить инкогнито клавиатуры?</string>
+    <string name="incognito_off_text">Клавиатура сможет запоминать слова из ваших записей и подсказывать их в других приложениях и хранилищах, а это может выдать, что вы пишете. Поля паролей останутся инкогнито.</string>
+    <string name="turn_off">Выключить</string>
 </resources>

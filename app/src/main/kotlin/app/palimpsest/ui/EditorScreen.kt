@@ -130,6 +130,7 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
     val folders = ui.folders
     var dialog by remember { mutableStateOf<String?>(null) } // "color" | "folder" | "attach"
     var pendingLink by remember { mutableStateOf<String?>(null) }
+    var linksOpen by remember { mutableStateOf(false) }
     var camera by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf(false) }
     var viewing by remember { mutableStateOf<String?>(null) }
@@ -358,7 +359,11 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
     // Picking an entry to link to: the field to insert into, and whether "[[" was typed.
     var linking by remember { mutableStateOf<Pair<MdController, Boolean>?>(null) }
     val followLink: (String) -> Unit = { url ->
-        if (url.startsWith("note:")) vm.openLinked(url.removePrefix("note:")) else pendingLink = url
+        when {
+            url.startsWith("note:") -> vm.openLinked(url.removePrefix("note:"))
+            url.startsWith("folder:") -> vm.openFolder(url.removePrefix("folder:"))
+            else -> pendingLink = url
+        }
     }
 
     // Search inside the entry; opened from a search in the list, it starts with that query.
@@ -388,9 +393,15 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
             topBar = {
                 TopAppBar(
                     title = {
-                        val folder = folders.firstOrNull { it.folderId == draft.folderId }
-                        if (isNote && folder != null) {
-                            Text(folder.name, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        val path = folders.path(draft.folderId)
+                        if (isNote && path.isNotEmpty()) {
+                            Text(
+                                path.joinToString(" / ") { it.name },
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = background),
@@ -399,6 +410,7 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                     },
                     actions = {
                         IconButton(onClick = { finding = !finding }) { Icon(Icons.Filled.Search, stringResource(R.string.find_in_entry)) }
+                        IconButton(onClick = { linksOpen = true }) { Icon(NoteLinkIcon, stringResource(R.string.links_title)) }
                         IconButton(onClick = { editing = !editing; selected = null }) {
                             if (editing) Icon(EyeIcon, stringResource(R.string.md_read)) else Icon(Icons.Filled.Edit, stringResource(R.string.md_edit))
                         }
@@ -612,7 +624,7 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                             find = find,
                         )
                     }
-                    Backlinks(draft.entryId, ui, onOpen = vm::openLinked)
+                    Backlinks(draft.entryId, ui, onOpen = vm::openLinked, onOpenFolder = vm::openFolder)
                     Spacer(Modifier.height(16.dp))
                     Text(
                         pluralStringResource(R.plurals.word_count, words, words),
@@ -655,13 +667,39 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
     }
     ui.cropping?.let { CropDialog(it, onDone = vm::finishCrop, onCancel = vm::cancelCrop) }
     linking?.let { (field, afterBrackets) ->
-        NoteLinkDialog(
-            ui.allEntries.filter { it.trashedMs == null && it.entryId != draft.entryId },
-            onPick = { e ->
+        LinkPickerDialog(
+            ui.graphNodes(context).filter { it.id != draft.entryId },
+            title = R.string.note_link_pick,
+            onPick = { n ->
                 linking = null
-                field.noteLink(e.displayTitle(context), e.entryId, afterBrackets)
+                field.noteLink(n.title, n.id, afterBrackets, n.isFolder)
             },
             onDismiss = { linking = null },
+        )
+    }
+    if (linksOpen) {
+        val nodes = ui.graphNodes(context)
+        val me = GNode(draft.entryId ?: "", draft.title.ifBlank { stringResource(R.string.untitled) }, draft.kind.node())
+        val outgoing = Links.targets(draft.body).filter { it != draft.entryId }
+        val incoming = draft.entryId?.let { id -> ui.links.filter { it.toId == id && it.fromId != id }.map { it.fromId }.distinct() }.orEmpty()
+        LinksPanel(
+            me, outgoing, incoming, nodes,
+            savedLinks = ui.links.map { it.fromId to it.toId },
+            onAddOut = { n ->
+                val field = active
+                if (editing && field != null) field.noteLink(n.title, n.id, false, n.isFolder)
+                else vm.editBody(Links.append(draft.body, n.title, n.isFolder, n.id))
+            },
+            onRemoveOut = { id -> vm.editBody(Links.remove(draft.body, id)) },
+            onAddIn = { n -> vm.linkHere(n.id) },
+            onRemoveIn = { id -> vm.unlinkHere(id) },
+            onToggleOther = vm::toggleLink,
+            onOpen = { n ->
+                linksOpen = false
+                if (n.isFolder) vm.openFolder(n.id) else vm.openLinked(n.id)
+            },
+            onOpenGraph = draft.entryId?.let { { linksOpen = false; vm.openGraphHere() } },
+            onDismiss = { linksOpen = false },
         )
     }
     viewing?.let { id -> ImageViewer(id, vm::fullImage, onClose = { viewing = null }) }
@@ -690,71 +728,29 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
 internal fun EntrySummary.displayTitle(context: Context) =
     title.ifBlank { previewPlain(preview.lineSequence().firstOrNull().orEmpty()) }.ifBlank { context.getString(R.string.untitled) }
 
-/** Entries that link to [entryId], at the bottom of read mode. */
+/** Entries and folders that link to [entryId], at the bottom of read mode. */
 @Composable
-private fun Backlinks(entryId: String?, ui: UiState, onOpen: (String) -> Unit) {
+private fun Backlinks(entryId: String?, ui: UiState, onOpen: (String) -> Unit, onOpenFolder: (String) -> Unit) {
     if (entryId == null) return
-    val from = ui.links.filter { it.toId == entryId }.map { it.fromId }.toSet()
-    val entries = ui.allEntries.filter { it.entryId in from }
-    if (entries.isEmpty()) return
     val context = LocalContext.current
+    val from = ui.links.filter { it.toId == entryId }.map { it.fromId }.toSet()
+    val nodes = ui.graphNodes(context).filter { it.id in from }
+    if (nodes.isEmpty()) return
     Spacer(Modifier.height(24.dp))
     Text(stringResource(R.string.backlinks), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
     Spacer(Modifier.height(6.dp))
-    for (e in entries) {
+    for (n in nodes) {
         Row(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { onOpen(e.entryId) }.padding(vertical = 10.dp, horizontal = 4.dp),
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                .clickable { if (n.isFolder) onOpenFolder(n.id) else onOpen(n.id) }
+                .padding(vertical = 10.dp, horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(NoteLinkIcon, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Icon(if (n.isFolder) FolderIcon else NoteLinkIcon, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.width(12.dp))
-            Text(e.displayTitle(context), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(n.title, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
-}
-
-/** Search the vault's entries and pick one to link to. */
-@Composable
-private fun NoteLinkDialog(entries: List<EntrySummary>, onPick: (EntrySummary) -> Unit, onDismiss: () -> Unit) {
-    var query by remember { mutableStateOf("") }
-    val context = LocalContext.current
-    val terms = Md.findTerms(query)
-    val shown = entries.filter { e -> terms.isEmpty() || Md.countMatches(e.displayTitle(context) + "\n" + e.preview, terms) > 0 }.take(50)
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        icon = { Icon(NoteLinkIcon, null) },
-        title = { Text(stringResource(R.string.note_link_pick)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-                        SecureTextField(query, { query = it }, stringResource(R.string.note_link_search), Modifier.fillMaxWidth(), plain = true)
-                    }
-                }
-                LazyColumn(Modifier.height(320.dp)) {
-                    items(shown, key = { it.entryId }) { e ->
-                        Column(
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { onPick(e) }.padding(vertical = 10.dp, horizontal = 8.dp),
-                        ) {
-                            Text(e.displayTitle(context), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(
-                                stringResource(
-                                    when (e.kind) {
-                                        EntryKind.NOTE -> R.string.section_notes
-                                        EntryKind.DIARY -> R.string.section_diary
-                                        EntryKind.TODO -> R.string.section_todo
-                                    },
-                                ),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
-    )
 }
 
 /** Picks the day a diary entry belongs to. */

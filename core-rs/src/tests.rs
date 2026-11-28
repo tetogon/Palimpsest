@@ -287,8 +287,8 @@ fn folders_pins_colors_survive_reopen_and_folder_delete_frees_notes() {
     let f = Fixture::new();
     let c = f.open();
     let s = create(&c, "pw");
-    let work = s.create_folder("Работа".into()).unwrap();
-    let home = s.create_folder("Дом".into()).unwrap();
+    let work = s.create_folder("Работа".into(), None).unwrap();
+    let home = s.create_folder("Дом".into(), None).unwrap();
     let a = s.save(None, EntryKind::Note, Some(work.clone()), "a".into(), "".into()).unwrap();
     let b = s.save(None, EntryKind::Note, None, "b".into(), "".into()).unwrap();
     assert_eq!(s.move_to_folder(vec![b.clone()], Some(home.clone())).unwrap(), 1);
@@ -309,6 +309,117 @@ fn folders_pins_colors_survive_reopen_and_folder_delete_frees_notes() {
     s.delete_folder(work.clone()).unwrap();
     assert_eq!(s.folders().unwrap().len(), 1);
     assert_eq!(get(&a).folder_id, None, "notes of a deleted folder stay, without a folder");
+}
+
+/// (name, parent name, depth, notes) in the order the tree is shown.
+fn tree(s: &Session) -> Vec<(String, Option<String>, u32, u32)> {
+    let folders = s.folders().unwrap();
+    let name = |id: &str| folders.iter().find(|f| f.folder_id == id).unwrap().name.clone();
+    folders.iter().map(|f| (f.name.clone(), f.parent_id.as_deref().map(name), f.depth, f.note_count)).collect()
+}
+
+fn row(name: &str, parent: Option<&str>, depth: u32, notes: u32) -> (String, Option<String>, u32, u32) {
+    (name.into(), parent.map(Into::into), depth, notes)
+}
+
+#[test]
+fn folders_nest_to_any_depth_and_move_up_when_deleted() {
+    let f = Fixture::new();
+    let c = f.open();
+    let s = create(&c, "pw");
+    let work = s.create_folder("Work".into(), None).unwrap();
+    let home = s.create_folder("Home".into(), None).unwrap();
+    let proj = s.create_folder("Projects".into(), Some(work.clone())).unwrap();
+    let x = s.create_folder("X".into(), Some(proj.clone())).unwrap();
+    let deep = (0..20).fold(x.clone(), |p, i| s.create_folder(format!("d{i}"), Some(p)).unwrap());
+    s.save(None, EntryKind::Note, Some(x.clone()), "in x".into(), "".into()).unwrap();
+    s.save(None, EntryKind::Note, Some(work.clone()), "in work".into(), "".into()).unwrap();
+    s.save(None, EntryKind::Note, Some(deep.clone()), "deep".into(), "".into()).unwrap();
+    assert!(s.create_folder("bad".into(), Some("00".repeat(16))).is_err());
+    s.lock().unwrap();
+
+    let s = unlock(&c, "pw").unwrap();
+    let t = tree(&s);
+    assert_eq!(t.len(), 24);
+    assert_eq!(t[..4], [row("Home", None, 0, 0), row("Work", None, 0, 1), row("Projects", Some("Work"), 1, 0), row("X", Some("Projects"), 2, 1)]);
+    assert_eq!(t[23], row("d19", Some("d18"), 22, 1));
+
+    // Not into itself or below itself; to the top and back is fine.
+    assert!(s.move_folder(work.clone(), Some(work.clone())).is_err());
+    assert!(s.move_folder(work.clone(), Some(deep.clone())).is_err());
+    s.move_folder(proj.clone(), Some(home.clone())).unwrap();
+    assert_eq!(tree(&s)[..3], [row("Home", None, 0, 0), row("Projects", Some("Home"), 1, 0), row("X", Some("Projects"), 2, 1)]);
+    assert_eq!(tree(&s).last().unwrap(), &row("Work", None, 0, 1));
+    s.move_folder(proj.clone(), Some(work.clone())).unwrap();
+
+    // Deleting Projects lifts X and its notes into Work; deleting Work lifts them to the top.
+    s.delete_folder(proj.clone()).unwrap();
+    assert_eq!(tree(&s)[..3], [row("Home", None, 0, 0), row("Work", None, 0, 1), row("X", Some("Work"), 1, 1)]);
+    s.delete_folder(work.clone()).unwrap();
+    assert_eq!(tree(&s)[..2], [row("Home", None, 0, 0), row("X", None, 0, 1)]);
+    let in_work = s.entries().unwrap().into_iter().find(|e| e.title == "in work").unwrap();
+    assert_eq!(in_work.folder_id, None);
+}
+
+#[test]
+fn folders_link_and_are_linked_and_keep_their_links_through_a_rename() {
+    let f = Fixture::new();
+    let c = f.open();
+    let s = create(&c, "pw");
+    let a = s.create_folder("A".into(), None).unwrap();
+    let b = s.create_folder("B".into(), None).unwrap();
+    let n = s.save(None, EntryKind::Note, None, "n".into(), format!("see [A](folder:{a}) and [x](note:{})", "00".repeat(16))).unwrap();
+    s.set_folder_body(a.clone(), format!("[n](note:{n})\n[B](folder:{b})")).unwrap();
+    s.rename_folder(a.clone(), "A2".into()).unwrap();
+    s.lock().unwrap();
+
+    let s = unlock(&c, "pw").unwrap();
+    let mut links: Vec<(String, String)> = s.note_links().unwrap().into_iter().map(|l| (l.from_id, l.to_id)).collect();
+    links.sort();
+    let mut want = vec![(n.clone(), a.clone()), (a.clone(), n.clone()), (a.clone(), b.clone())];
+    want.sort();
+    assert_eq!(links, want, "a link to a missing entry is left out");
+    let folder = s.folders().unwrap().into_iter().find(|f| f.folder_id == a).unwrap();
+    assert_eq!(folder.name, "A2");
+    assert!(folder.body.contains(&n), "a rename keeps the folder's links");
+    assert!(s.set_folder_body(n.clone(), String::new()).is_err(), "only folders");
+}
+
+#[test]
+fn folders_moved_into_each_other_on_two_phones_make_no_loop() {
+    let f = Fixture::new();
+    let c = f.open();
+    let s = create(&c, "pw");
+    let a = s.create_folder("A".into(), None).unwrap();
+    let b = s.create_folder("B".into(), None).unwrap();
+    s.save(None, EntryKind::Note, Some(a.clone()), "n".into(), "".into()).unwrap();
+    s.lock().unwrap();
+    drop(c);
+
+    let (pa, one) = device(&f, "one.bin");
+    let (pb, two) = device(&f, "two.bin");
+    let s1 = unlock(&one, "pw").unwrap();
+    s1.move_folder(a.clone(), Some(b.clone())).unwrap();
+    s1.lock().unwrap();
+    let s2 = unlock(&two, "pw").unwrap();
+    s2.move_folder(b.clone(), Some(a.clone())).unwrap();
+    s2.lock().unwrap();
+    let (a0, b0) = (path_of(&f, "one0.bin"), path_of(&f, "two0.bin"));
+    fs::copy(&pa, &a0).unwrap();
+    fs::copy(&pb, &b0).unwrap();
+    one.merge_from(b0, u32::MAX).unwrap().blocks();
+    two.merge_from(a0, u32::MAX).unwrap().blocks();
+
+    let (s1, s2) = (unlock(&one, "pw").unwrap(), unlock(&two, "pw").unwrap());
+    let t = tree(&s1);
+    assert_eq!(t, tree(&s2), "both phones show the same tree");
+    assert_eq!(t.len(), 2);
+    assert_eq!(t[0].2, 0, "the loop is cut: one of them is at the top");
+    let notes = |name: &str| if name == "A" { 1 } else { 0 };
+    assert_eq!((t[1].2, t[0].3, t[1].3), (1, notes(&t[0].0), notes(&t[1].0)), "notes count where they are");
+    // Moving either one is allowed again.
+    let top = if t[0].0 == "A" { &a } else { &b };
+    s1.move_folder(top.clone(), None).unwrap();
 }
 
 #[test]
@@ -528,9 +639,9 @@ fn tags_rename_merge_delete_and_folders_keep_their_order() {
     assert!(s.tags().unwrap().is_empty());
     assert!(s.rename_tag("x".into(), "  ".into()).is_err());
 
-    let x = s.create_folder("x".into()).unwrap();
-    let y = s.create_folder("y".into()).unwrap();
-    let z = s.create_folder("z".into()).unwrap();
+    let x = s.create_folder("x".into(), None).unwrap();
+    let y = s.create_folder("y".into(), None).unwrap();
+    let z = s.create_folder("z".into(), None).unwrap();
     let order = |s: &Session| s.folders().unwrap().into_iter().map(|f| f.name).collect::<Vec<_>>();
     assert_eq!(order(&s), ["x", "y", "z"]);
     s.reorder_folders(vec![z, x, y]).unwrap();
@@ -550,7 +661,7 @@ fn exported_vault_opens_alone_with_fresh_keys_and_imports_elsewhere() {
     let c = f.open();
     create(&c, "other").lock().unwrap();
     let s = create(&c, "pw");
-    let folder = s.create_folder("Work".into()).unwrap();
+    let folder = s.create_folder("Work".into(), None).unwrap();
     let note = s.save(None, EntryKind::Note, Some(folder.clone()), "plan".into(), "".into()).unwrap();
     let photo: Vec<u8> = (0..9_000u32).map(|i| (i % 253) as u8).collect();
     let a = s.add_attachment(note.clone(), photo.clone(), "image/jpeg".into(), Some(vec![7; 50]), 0, 4, 3).unwrap();

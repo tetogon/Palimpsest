@@ -26,6 +26,8 @@ class AppSettings(context: Context) {
         val clearClipboard: Boolean = true,
         /** Disable copy and cut in entries altogether. */
         val blockCopy: Boolean = false,
+        /** Ask keyboards not to learn from what is typed (password fields always do). */
+        val incognitoKeyboard: Boolean = true,
         /** Hide Markdown markers (`**`, `#`, …) in the editor except on the line being edited. */
         val hideMarkdown: Boolean = true,
         /** Let the system take screenshots and record the screen (FLAG_SECURE off). */
@@ -55,6 +57,7 @@ class AppSettings(context: Context) {
             backgroundLockSeconds = prefs.getInt(BACKGROUND, 60),
             clearClipboard = prefs.getBoolean(CLEAR_CLIPBOARD, true),
             blockCopy = prefs.getBoolean(BLOCK_COPY, false),
+            incognitoKeyboard = prefs.getBoolean(INCOGNITO_KEYBOARD, true),
             hideMarkdown = prefs.getBoolean(HIDE_MARKDOWN, true),
             allowScreenshots = prefs.getBoolean(SCREENSHOTS, false),
             swipeSections = prefs.getBoolean(SWIPE, true),
@@ -74,6 +77,7 @@ class AppSettings(context: Context) {
             .putInt(BACKGROUND, v.backgroundLockSeconds)
             .putBoolean(CLEAR_CLIPBOARD, v.clearClipboard)
             .putBoolean(BLOCK_COPY, v.blockCopy)
+            .putBoolean(INCOGNITO_KEYBOARD, v.incognitoKeyboard)
             .putBoolean(HIDE_MARKDOWN, v.hideMarkdown)
             .putBoolean(SCREENSHOTS, v.allowScreenshots)
             .putBoolean(SWIPE, v.swipeSections)
@@ -95,6 +99,7 @@ class AppSettings(context: Context) {
         private const val BACKGROUND = "background_lock_seconds"
         private const val CLEAR_CLIPBOARD = "clear_clipboard"
         private const val BLOCK_COPY = "block_copy"
+        private const val INCOGNITO_KEYBOARD = "incognito_keyboard"
         private const val HIDE_MARKDOWN = "hide_markdown"
         private const val SCREENSHOTS = "allow_screenshots"
         private const val SWIPE = "swipe_sections"

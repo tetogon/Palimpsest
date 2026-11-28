@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -108,7 +109,7 @@ fun AppRoot(vm: AppViewModel = viewModel()) {
                 // A fresh editor for every opening, also when a link leads from entry to entry.
                 key(screen.visit) { EditorScreen(screen.draft, ui, vm) }
             }
-            Screen.Graph -> {
+            is Screen.Graph -> {
                 BackHandler(onBack = vm::closeGraph)
                 GraphScreen(ui, vm)
             }
@@ -234,6 +235,16 @@ private fun UnlockScreen(
             TextButton(onClick = onCreate, enabled = !busy) {
                 Text(stringResource(R.string.new_vault), style = MaterialTheme.typography.titleSmall)
             }
+            // Android 7 has no incognito flag keyboards must honour (it came with 8.0).
+            if (android.os.Build.VERSION.SDK_INT < 26) {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    stringResource(R.string.old_android_keyboard),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+            }
         }
         IconButton(
             onClick = onAppSettings,
@@ -293,7 +304,7 @@ private fun CreateVaultScreen(
 
 private const val REPO_URL = "https://github.com/tetogon/Palimpsest"
 
-private enum class SettingsDialog { IDLE, BACKGROUND, CHANGE_PASSWORD, WIPE, RECLAIM, DELETE_VAULT, RESTORE, RESTORE_PASSWORD, IMPORT, EXPORT, MERGE, SYNC, MD_EXPORT }
+private enum class SettingsDialog { IDLE, BACKGROUND, CHANGE_PASSWORD, WIPE, RECLAIM, DELETE_VAULT, RESTORE, RESTORE_PASSWORD, IMPORT, EXPORT, MERGE, SYNC, MD_EXPORT, CRASH, INCOGNITO_OFF }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -303,6 +314,8 @@ private fun SettingsScreen(ui: UiState, withVault: Boolean, vm: AppViewModel, on
     var dialog by remember { mutableStateOf<SettingsDialog?>(null) }
     val snackbar = remember { SnackbarHostState() }
     val context = LocalContext.current
+    // The last crash report, if there is one (a few KB, read once).
+    var crash by remember { mutableStateOf(app.palimpsest.CrashLog.read(context)) }
     val message = ui.info ?: ui.error
     LaunchedEffect(message) {
         if (message != null) {
@@ -401,6 +414,9 @@ private fun SettingsScreen(ui: UiState, withVault: Boolean, vm: AppViewModel, on
                 SwitchRow(ScreenshotIcon, R.string.allow_screenshots, R.string.allow_screenshots_hint, values.allowScreenshots) {
                     change(values.copy(allowScreenshots = it))
                 }
+                SwitchRow(null, R.string.incognito_keyboard, R.string.incognito_keyboard_hint, values.incognitoKeyboard) {
+                    if (it) change(values.copy(incognitoKeyboard = true)) else dialog = SettingsDialog.INCOGNITO_OFF
+                }
             }
 
             GroupTitle(R.string.clipboard_title)
@@ -458,12 +474,37 @@ private fun SettingsScreen(ui: UiState, withVault: Boolean, vm: AppViewModel, on
                 }
                 ActionRow(Icons.Filled.Star, R.string.support_star, R.string.support_star_hint) { open(REPO_URL) }
                 ActionRow(Icons.Filled.Info, R.string.support_issues, R.string.support_issues_hint) { open("$REPO_URL/issues") }
+                if (crash != null) {
+                    ActionRow(Icons.Filled.Warning, R.string.crash_report, R.string.crash_report_hint) { dialog = SettingsDialog.CRASH }
+                }
             }
             Spacer(Modifier.height(32.dp))
         }
     }
 
     val close = { dialog = null }
+    if (dialog == SettingsDialog.INCOGNITO_OFF) {
+        AlertDialog(
+            onDismissRequest = close,
+            icon = { Icon(Icons.Filled.Warning, null) },
+            title = { Text(stringResource(R.string.incognito_off_title)) },
+            text = { Text(stringResource(R.string.incognito_off_text)) },
+            confirmButton = {
+                TextButton(onClick = { change(values.copy(incognitoKeyboard = false)); close() }) {
+                    Text(stringResource(R.string.turn_off), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = close) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
+    if (dialog == SettingsDialog.CRASH) {
+        CrashDialog(
+            crash.orEmpty(),
+            onCopy = { (context.applicationContext as app.palimpsest.PalimpsestApp).clipboard.copy(crash.orEmpty()) },
+            onDelete = { app.palimpsest.CrashLog.delete(context); crash = null; close() },
+            onDismiss = close,
+        )
+    }
     if (ui.joinSync) {
         AlertDialog(
             onDismissRequest = vm::dismissJoinSync,
@@ -539,7 +580,7 @@ private fun SettingsScreen(ui: UiState, withVault: Boolean, vm: AppViewModel, on
             close()
             markdownTo.launch("notes-$stamp.zip")
         }, onDismiss = close)
-        null -> Unit
+        SettingsDialog.CRASH, SettingsDialog.INCOGNITO_OFF, null -> Unit
     }
 }
 
@@ -801,5 +842,35 @@ private fun WipeDialog(armed: Boolean, onArm: (String) -> Unit, onDisarm: () -> 
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+/** The last crash report, to paste into an issue. */
+@Composable
+private fun CrashDialog(report: String, onCopy: () -> Unit, onDelete: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Filled.Warning, null) },
+        title = { Text(stringResource(R.string.crash_report)) },
+        text = {
+            Column {
+                Text(stringResource(R.string.crash_report_explain), style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(12.dp))
+                Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                    Text(
+                        report,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace),
+                        modifier = Modifier
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState())
+                            .horizontalScroll(rememberScrollState())
+                            .padding(12.dp),
+                        softWrap = false,
+                    )
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onCopy) { Text(stringResource(R.string.copy)) } },
+        dismissButton = { TextButton(onClick = onDelete) { Text(stringResource(R.string.delete)) } },
     )
 }

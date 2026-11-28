@@ -37,6 +37,7 @@
     <string name="task_body_hint">Details</string>
     <string name="edited_at">Edited %s</string>
     <string name="unlock_subtitle">Enter the password of a vault</string>
+    <string name="old_android_keyboard">On Android 7 the keyboard may remember the words of your entries: use one with its own incognito mode, or with learning turned off. Any app can read the clipboard here, so consider turning copying off in the settings.</string>
     <string name="vault_settings">This vault</string>
     <string name="purge_hint_short">Old versions stay encrypted until you erase them; safer against someone comparing two copies of the file</string>
     <string name="kb">%d KB</string>
@@ -101,7 +102,18 @@
     <string name="new_folder">New folder</string>
     <string name="folder_name">Folder name</string>
     <string name="delete_folder">Delete folder</string>
-    <string name="delete_folder_confirm">Delete the folder “%s”? Its notes stay, without a folder.</string>
+    <string name="delete_folder_confirm">Delete the folder “%s”? Its notes and subfolders stay, one level up.</string>
+    <string name="move_folder">Move folder</string>
+    <string name="folder_empty">Empty</string>
+    <plurals name="notes_count">
+        <item quantity="one">%d note</item>
+        <item quantity="other">%d notes</item>
+    </plurals>
+    <plurals name="folders_count">
+        <item quantity="one">%d folder</item>
+        <item quantity="other">%d folders</item>
+    </plurals>
+    <string name="top_level">Top level</string>
     <string name="save">Save</string>
     <string name="sort">Sort</string>
     <string name="sort_updated">Last edited</string>
@@ -141,6 +153,10 @@
     <string name="body">Write…</string>
     <string name="back">Back</string>
     <string name="delete">Delete</string>
+    <string name="copy">Copy</string>
+    <string name="crash_report">Crash report</string>
+    <string name="crash_report_hint">The app crashed last time. Copy the report into an issue</string>
+    <string name="crash_report_explain">Only the error and the places in the code where it happened: no entries, no passwords, no device name. Kept on this phone until you delete it.</string>
     <string name="delete_confirm">Delete this entry for good?</string>
     <string name="cancel">Cancel</string>
     <string name="conflict">Another version of this entry was edited elsewhere.</string>
@@ -337,4 +353,23 @@
     <string name="tags_hint">Tap to filter, hold to rename or delete</string>
     <string name="tag_rename_hint">Renamed in every entry. A name that already exists merges the two tags.</string>
     <string name="tag_delete_confirm">Remove #%1$s from %2$d entries? The entries stay.</string>
+    <string name="plus_note">Note</string>
+    <string name="plus_folder">Folder</string>
+    <string name="links_title">Links</string>
+    <string name="links_list">List</string>
+    <string name="links_graph">Graph</string>
+    <string name="links_out">Links to (%d)</string>
+    <string name="links_in">Linked from (%d)</string>
+    <string name="links_add_out">Link to…</string>
+    <string name="links_add_in">Link here from…</string>
+    <string name="links_none_out">This entry links nowhere yet.</string>
+    <string name="links_none_in">Nothing links here yet.</string>
+    <string name="remove_link">Remove link</string>
+    <string name="graph_folders">Folders</string>
+    <string name="links_open_graph">Open in graph</string>
+    <string name="incognito_keyboard">Incognito keyboard</string>
+    <string name="incognito_keyboard_hint">Asks the keyboard not to learn from what you type. Password fields always stay incognito.</string>
+    <string name="incognito_off_title">Turn off incognito keyboard?</string>
+    <string name="incognito_off_text">The keyboard will be able to learn words from your entries and suggest them in other apps and vaults, which can give away what you write. Password fields stay incognito.</string>
+    <string name="turn_off">Turn off</string>
 </resources>
