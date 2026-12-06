@@ -1,0 +1,7 @@
+Insert menu: type "/" or tap + above the keyboard for headings, lists, toggles, tables, code, formulas, links, dates and attachments.
+Toggle lists that fold away.
+An optional key file next to the password.
+Videos and any files up to 8 MB, encrypted like everything else.
+Search shows the text around the match, across all sections, and filters by section or folder.
+Photos and tags added on two phones are all kept after a sync.
+Sync writes only what the cloud file lacks.
