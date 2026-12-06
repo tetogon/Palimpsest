@@ -1,5 +1,7 @@
 package app.palimpsest.ui
 
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.Icons
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -263,6 +265,54 @@ class MdController {
     var alignAtCursor by mutableStateOf(MdAlign.START)
         private set
 
+    /** Where the "/" that opened the insert menu sits, or -1. */
+    private var slashAt = -1
+
+    /** What was typed after that "/", the menu's filter; null while there is no menu. */
+    var slashQuery by mutableStateOf<String?>(null)
+        private set
+
+    /** A "/" typed at the start of a line or after a space opens the insert menu. */
+    internal fun slashTyped(at: Int) {
+        slashAt = at
+    }
+
+    /** The menu stays while the cursor is right after "/" and a word: a space or a move closes it. */
+    internal fun updateSlash() {
+        val v = view
+        val at = slashAt
+        if (v == null || at < 0) {
+            if (slashQuery != null) slashQuery = null
+            return
+        }
+        val t = v.text
+        val sel = v.selectionEnd
+        val ok = v.selectionStart == sel && at < t.length && t[at] == '/' && sel > at && sel - at <= 24 &&
+            (at + 1 until sel).none { t[it].isWhitespace() }
+        if (ok) {
+            slashQuery = t.substring(at + 1, sel)
+        } else {
+            closeSlash()
+        }
+    }
+
+    fun closeSlash() {
+        slashAt = -1
+        slashQuery = null
+    }
+
+    /** Removes the "/" and what was typed after it; the cursor goes where the "/" was. */
+    fun takeSlash() {
+        val v = view ?: return closeSlash()
+        val at = slashAt
+        val end = v.selectionEnd
+        closeSlash()
+        if (at < 0 || at >= v.text.length || v.text[at] != '/') return
+        beforeChange(force = true)
+        v.text.delete(at, end.coerceIn(at + 1, v.text.length))
+        v.setSelection(at)
+    }
+
     internal fun selectionChanged() {
         val v = view ?: return
         val (ls, le) = lineBounds(v.text, v.selectionStart)
@@ -372,6 +422,53 @@ class MdController {
         val next = prefix + if (level >= 3) content else "#".repeat(level + 1) + " " + content
         text.replace(ls, le, next)
         view?.setSelection((ls + next.length).coerceAtMost(text.length))
+    }
+
+    /** Makes the current line a heading of [level] (1–3), or plain text if it already is one. */
+    fun setHeading(level: Int) = edit { text, s, _ ->
+        val (ls, le) = lineBounds(text, s)
+        val line = text.substring(ls, le)
+        val prefix = Md.ALIGN.find(line)?.value.orEmpty()
+        val rest = line.substring(prefix.length)
+        val current = Md.HEADING.matchEntire(rest)?.groupValues?.get(1)?.length ?: 0
+        val content = rest.replaceFirst(Regex("""^#{1,6}\s+"""), "")
+        val next = prefix + if (current == level) content else "#".repeat(level) + " " + content
+        text.replace(ls, le, next)
+        view?.setSelection((ls + next.length).coerceAtMost(text.length))
+    }
+
+    /**
+     * Lines [open], an empty one for the cursor, and [close] (a code or formula block): in
+     * place of an empty line, or under the current one.
+     */
+    fun insertFence(open: String, close: String) = edit { text, s, _ ->
+        val (ls, le) = lineBounds(text, s)
+        val block = "$open\n\n$close"
+        if (text.substring(ls, le).isBlank()) {
+            text.replace(ls, le, block)
+            view?.setSelection(ls + open.length + 1)
+        } else {
+            text.insert(le, "\n" + block)
+            view?.setSelection(le + 1 + open.length + 1)
+        }
+    }
+
+    /** A horizontal rule on its own line, the cursor on the line after it. */
+    fun divider() = edit { text, s, _ ->
+        val (ls, le) = lineBounds(text, s)
+        if (text.substring(ls, le).isBlank()) {
+            text.replace(ls, le, "---\n")
+            view?.setSelection(ls + 4)
+        } else {
+            // A blank line first: "---" right under text would read as a heading elsewhere.
+            text.insert(le, "\n\n---\n")
+            view?.setSelection(le + 6)
+        }
+    }
+
+    fun insertText(t: String) = edit { text, s, e ->
+        text.replace(s, e, t)
+        view?.setSelection(s + t.length)
     }
 
     /** Left → centre → right for the selected lines. */
@@ -645,6 +742,7 @@ fun MarkdownEditField(
                         focused()
                     }
                     controller.selectionChanged()
+                    controller.updateSlash()
                     // Re-style only when the cursor moves to another line. Distance from the
                     // end, so typing within the line does not count as a move.
                     val (s, e) = activeLines()
@@ -672,6 +770,9 @@ fun MarkdownEditField(
                     override fun onTextChanged(s: CharSequence, start: Int, before: Int, count: Int) {
                         if (internal) return
                         newlineAt = if (count == 1 && before == 0 && s.getOrNull(start) == '\n') start else -1
+                        if (count == 1 && before == 0 && s.getOrNull(start) == '/' && (start == 0 || s[start - 1].isWhitespace())) {
+                            controller.slashTyped(start)
+                        }
                         // "[[" starts a link to another entry.
                         bracketsTyped = count == 1 && before == 0 && s.getOrNull(start) == '[' && s.getOrNull(start - 1) == '['
                     }
@@ -692,6 +793,7 @@ fun MarkdownEditField(
                         val text = s.toString()
                         echo.emitted = text
                         onChange(text)
+                        controller.updateSlash()
                         if (bracketsTyped) {
                             bracketsTyped = false
                             post { brackets() }
@@ -728,9 +830,12 @@ fun FormatBar(
     modifier: Modifier = Modifier,
     onTable: () -> Unit = {},
     tools: (@Composable RowScope.() -> Unit)? = null,
+    onInsert: (() -> Unit)? = null,
+    inserting: Boolean = false,
 ) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, modifier = modifier.fillMaxWidth()) {
         Row(Modifier.navigationBarsPadding(), verticalAlignment = Alignment.CenterVertically) {
+            if (onInsert != null && tools == null) ToggleTool(Icons.Filled.Add, R.string.insert, inserting, onInsert)
             IconTool(AttachIcon, R.string.attach, onAttach)
             VerticalDivider(Modifier.height(24.dp))
             Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {

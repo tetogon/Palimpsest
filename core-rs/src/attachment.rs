@@ -15,6 +15,7 @@ const A_THUMB_PARTS: u8 = 0x06;
 const A_DURATION: u8 = 0x07;
 const A_WIDTH: u8 = 0x08;
 const A_HEIGHT: u8 = 0x09;
+const A_NAME: u8 = 0x0A;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AttachmentRef {
@@ -26,6 +27,8 @@ pub struct AttachmentRef {
     pub duration_ms: u64,
     pub width: u32,
     pub height: u32,
+    /// The file's name, for attached files; empty for photos and voice notes.
+    pub name: String,
 }
 
 impl AttachmentRef {
@@ -48,6 +51,9 @@ impl AttachmentRef {
         }
         if self.height > 0 {
             w.put_u32(A_HEIGHT, self.height);
+        }
+        if !self.name.is_empty() {
+            w.put(A_NAME, self.name.as_bytes());
         }
         w.into_bytes()
     }
@@ -74,6 +80,7 @@ impl AttachmentRef {
             duration_ms: u64_of(A_DURATION).unwrap_or(0),
             width: u32_of(A_WIDTH).unwrap_or(0),
             height: u32_of(A_HEIGHT).unwrap_or(0),
+            name: get(A_NAME).and_then(|v| String::from_utf8(v.to_vec()).ok()).unwrap_or_default(),
         })
     }
 
@@ -123,7 +130,11 @@ mod tests {
             duration_ms: 0,
             width: 1920,
             height: 1080,
+            name: String::new(),
         };
+        assert_eq!(AttachmentRef::decode(&r.encode()), Some(r.clone()));
+        let named = AttachmentRef { mime: "application/pdf".into(), name: "отчёт.pdf".into(), thumb: None, ..r.clone() };
+        assert_eq!(AttachmentRef::decode(&named.encode()), Some(named));
         assert_eq!(AttachmentRef::decode(&r.encode()), Some(r));
         assert!(AttachmentRef::decode(&[1, 2, 3]).is_none());
     }
@@ -131,7 +142,7 @@ mod tests {
     /// Found by fuzzing: a height without a width was dropped when the reference was rewritten.
     #[test]
     fn height_without_width_survives_a_rewrite() {
-        let r = AttachmentRef { seed: [8; 16], parts: 1, size: 5, mime: "image/jpeg".into(), thumb: None, duration_ms: 0, width: 0, height: 2 };
+        let r = AttachmentRef { seed: [8; 16], parts: 1, size: 5, mime: "image/jpeg".into(), thumb: None, duration_ms: 0, width: 0, height: 2, name: String::new() };
         assert_eq!(AttachmentRef::decode(&r.encode()), Some(r));
     }
 }

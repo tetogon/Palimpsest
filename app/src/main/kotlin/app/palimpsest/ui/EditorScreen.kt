@@ -1,5 +1,6 @@
 package app.palimpsest.ui
 
+import androidx.compose.runtime.mutableStateMapOf
 import android.graphics.Typeface
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.DropdownMenu
@@ -138,6 +139,16 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
     val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { if (it) camera = true }
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { if (it) recording = true }
     val gallery = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let(vm::attachFromGallery) }
+    val videoPick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let(vm::attachVideo) }
+    val filePick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let(vm::attachFile) }
+    var video by remember { mutableStateOf<AttachmentInfo?>(null) }
+    var file by remember { mutableStateOf<AttachmentInfo?>(null) }
+    var saving by remember { mutableStateOf<AttachmentInfo?>(null) }
+    val saveTo = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        val a = saving
+        saving = null
+        if (uri != null && a != null) vm.saveAttachment(a, uri)
+    }
     // Existing entries open for reading; new or empty ones straight into editing.
     var editing by remember { mutableStateOf(draft.entryId == null || draft.body.isBlank()) }
     val context = LocalContext.current
@@ -216,6 +227,9 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
         }
     }
     var active by remember { mutableStateOf<MdController?>(null) }
+    // Toggles opened in this visit (by block key): opening one is not an edit, so not stored.
+    val openToggles = remember { mutableStateMapOf<Long, Boolean>() }
+    var insertOpen by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<Long?>(null) }
     var focus by remember { mutableStateOf<FocusRequest?>(null) }
     val drag = remember { PhotoDrag() }
@@ -231,6 +245,7 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                     is DocText -> it.text
                     is DocPhoto -> it.side
                     is DocTable -> it.cells.flatten().joinToString(" ")
+                    is DocToggle -> it.summary + " " + it.body
                 }
             },
         )
@@ -279,26 +294,71 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
         }
         cell = null
     }
-    /** A new table under the cursor's line, or at the end; focus goes to its first cell. */
-    fun insertTable() {
-        val t = DocTable.empty(Doc.key())
+    /**
+     * Puts a new block where the cursor is: in place of an empty line, or under the cursor's
+     * line; with [takeLine] the line's text goes into the block ([make] gets it) and the line
+     * goes. In a field beside a photo or inside a toggle, the block goes after that one; with
+     * no cursor, at the end.
+     */
+    fun insertBlock(takeLine: Boolean, make: (String) -> DocBlock): DocBlock {
         val c = active
         val key = controllers.entries.firstOrNull { it.value === c }?.key
         val view = c?.view
         val text = view?.text?.toString()
-        val next = when {
-            key != null && key > 0 && view != null && text != null -> {
-                val end = text.indexOf('\n', view.selectionEnd.coerceIn(0, text.length)).let { if (it < 0) text.length else it }
-                Doc.insert(doc, t, key, end)
+        val here = key?.let { k -> doc.firstOrNull { it.key == k } as? DocText }
+        lateinit var made: DocBlock
+        val next = if (here != null && view != null && text != null) {
+            val cur = view.selectionEnd.coerceIn(0, text.length)
+            var ls = cur
+            while (ls > 0 && text[ls - 1] != '\n') ls--
+            val le = text.indexOf('\n', cur).let { if (it < 0) text.length else it }
+            val line = text.substring(ls, le)
+            if (line.isBlank() || takeLine) {
+                made = make(if (takeLine) line else "")
+                val cut = text.removeRange(ls, minOf(le + 1, text.length))
+                Doc.insert(Doc.setText(doc, here.key, cut), made, here.key, ls)
+            } else {
+                made = make("")
+                Doc.insert(doc, made, here.key, le)
             }
-            key != null && key < 0 -> {
-                val i = doc.indexOfFirst { it.key == -key }
-                doc.getOrNull(i + 1)?.let { Doc.insert(doc, t, it.key, 0) } ?: doc
+        } else {
+            made = make("")
+            val parent = key?.let { k -> doc.indexOfFirst { it.key == kotlin.math.abs(k) } } ?: -1
+            if (parent >= 0) {
+                doc.getOrNull(parent + 1)?.let { Doc.insert(doc, made, it.key, 0) } ?: doc
+            } else {
+                (doc.last() as DocText).let { Doc.insert(doc, made, it.key, it.text.length) }
             }
-            else -> (doc.last() as DocText).let { Doc.insert(doc, t, it.key, it.text.length) }
         }
         commitLayout(next)
+        return made
+    }
+
+    /** A new table under the cursor's line, or at the end; focus goes to its first cell. */
+    fun insertTable() {
+        val t = insertBlock(takeLine = false) { DocTable.empty(Doc.key()) }
         cellFocus = TableCell(t.key, 0, 0)
+    }
+
+    /** A new toggle, open; the cursor's line (if it has text) becomes its summary. */
+    fun insertToggle() {
+        val k = Doc.key()
+        openToggles[k] = true
+        val t = insertBlock(takeLine = true) { line ->
+            val summary = line.trim().replaceFirst(Regex("""^([-*+]\s+\[[ xX]]\s?|[-*+]\s+|\d{1,9}[.)]\s+|>\s?|#{1,6}\s+)"""), "")
+            DocToggle(k, summary, "")
+        } as DocToggle
+        focus = FocusRequest(k, t.summary.length)
+    }
+
+    /** Enter in a toggle's summary goes into its body, as in Notion: what follows the cursor goes there too. */
+    fun editToggleSummary(key: Long, text: String) {
+        val cut = text.indexOf('\n')
+        if (cut < 0) return commit(Doc.updateToggle(doc, key) { it.copy(summary = text) })
+        val rest = text.substring(cut + 1).replace("\n", " ")
+        commit(Doc.updateToggle(doc, key) { t -> t.copy(summary = text.substring(0, cut), body = if (t.body.isEmpty()) rest else join(rest, t.body)) })
+        openToggles[key] = true
+        focus = FocusRequest(-key, 0)
     }
 
     fun select(key: Long?) {
@@ -385,6 +445,62 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
         }
     }
     BackHandler(enabled = finding && selected == null) { finding = false }
+
+    fun startCamera() {
+        if (granted(context, Manifest.permission.CAMERA)) camera = true else cameraPermission.launch(Manifest.permission.CAMERA)
+    }
+    fun startVoice() {
+        if (granted(context, Manifest.permission.RECORD_AUDIO)) recording = true else micPermission.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    /** One choice from the insert menu: the "/" and its filter go first. */
+    fun runInsert(item: InsertItem) {
+        val c = active
+        if (c?.slashQuery != null) c.takeSlash()
+        insertOpen = false
+        when (item) {
+            InsertItem.H1 -> c?.setHeading(1)
+            InsertItem.H2 -> c?.setHeading(2)
+            InsertItem.H3 -> c?.setHeading(3)
+            InsertItem.BULLETS -> c?.list(MdController.ListKind.BULLET)
+            InsertItem.NUMBERS -> c?.list(MdController.ListKind.NUMBERED)
+            InsertItem.TASKS -> c?.list(MdController.ListKind.TASK)
+            InsertItem.QUOTE -> c?.list(MdController.ListKind.QUOTE)
+            InsertItem.TOGGLE -> insertToggle()
+            InsertItem.TABLE -> insertTable()
+            InsertItem.CODE -> c?.insertFence("```", "```")
+            InsertItem.FORMULA -> c?.insertFence("$$", "$$")
+            InsertItem.DIVIDER -> c?.divider()
+            InsertItem.NOTE_LINK -> c?.let { linking = it to false }
+            InsertItem.WEB_LINK -> c?.link()
+            InsertItem.DATE -> c?.insertText(LocalDate.now().format(DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG)))
+            InsertItem.PHOTO -> gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            InsertItem.CAMERA -> startCamera()
+            InsertItem.VIDEO -> videoPick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+            InsertItem.FILE -> filePick.launch(arrayOf("*/*"))
+            InsertItem.VOICE -> startVoice()
+        }
+    }
+    BackHandler(enabled = insertOpen) { insertOpen = false }
+
+    // Toggles: open ones, and any holding a match of a search inside the entry.
+    val found = remember(doc, find) {
+        if (find.isEmpty()) emptySet()
+        else doc.filterIsInstance<DocToggle>().filter { t -> find.any { t.summary.contains(it, true) || t.body.contains(it, true) } }.map { it.key }.toSet()
+    }
+    val toggles = ToggleState(
+        isOpen = { k -> openToggles[k] == true || k in found },
+        onToggle = { k -> openToggles[k] = !(openToggles[k] == true || k in found) },
+        onSummary = ::editToggleSummary,
+        onBody = { k, t -> commit(Doc.updateToggle(doc, k) { it.copy(body = t) }) },
+        onUnwrap = { k ->
+            val (next, f) = Doc.unwrap(doc, k)
+            commitLayout(next)
+            focus = f
+        },
+        summaryHint = stringResource(R.string.toggle_hint),
+        bodyHint = stringResource(R.string.toggle_body_hint),
+    )
 
     CompositionLocalProvider(LocalFindHits provides findHits) {
     Box(Modifier.fillMaxSize()) {
@@ -479,6 +595,8 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                     onOpenImage = { viewing = it.attachmentId },
                     onToggleVoice = vm::toggleVoice,
                     onRemove = { removing = it },
+                    onOpenVideo = { video = it },
+                    onOpenFile = { file = it },
                 )
                 if (editing && loose.any { it.isImage } && drag.item == null) {
                     Text(
@@ -541,6 +659,7 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                                 selected = null
                             },
                             onNextCell = ::nextCell,
+                            toggles = toggles,
                         )
                         // Room below the text; a tap there continues the last paragraph.
                         Box(
@@ -551,8 +670,28 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                             },
                         )
                     }
+                    val slash = active?.slashQuery
+                    if (insertOpen || slash != null) {
+                        InsertMenu(
+                            slash ?: "",
+                            onPick = ::runInsert,
+                            onClose = {
+                                insertOpen = false
+                                active?.closeSlash()
+                            },
+                        )
+                    }
                     FormatBar(
                         active, words, onAttach = { dialog = "attach" },
+                        onInsert = {
+                            if (insertOpen || slash != null) {
+                                insertOpen = false
+                                active?.closeSlash()
+                            } else {
+                                insertOpen = true
+                            }
+                        },
+                        inserting = insertOpen || slash != null,
                         canUndo = undoLog.isNotEmpty(), canRedo = redoLog.isNotEmpty(),
                         onUndo = ::undo, onRedo = ::redo,
                         onNoteLink = { active?.let { linking = it to false } },
@@ -615,6 +754,7 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                                         when {
                                             b is DocText && b.key == key -> b.copy(text = Md.toggleTask(b.text, line))
                                             b is DocPhoto && -b.key == key -> b.copy(side = Md.toggleTask(b.side, line))
+                                            b is DocToggle && -b.key == key -> b.copy(body = Md.toggleTask(b.body, line))
                                             else -> b
                                         }
                                     },
@@ -622,6 +762,7 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                             },
                             onLink = followLink,
                             find = find,
+                            toggles = toggles,
                         )
                     }
                     Backlinks(draft.entryId, ui, onOpen = vm::openLinked, onOpenFolder = vm::openFolder)
@@ -655,6 +796,14 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
             onVoice = {
                 dialog = null
                 if (granted(context, Manifest.permission.RECORD_AUDIO)) recording = true else micPermission.launch(Manifest.permission.RECORD_AUDIO)
+            },
+            onVideo = {
+                dialog = null
+                videoPick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+            },
+            onFile = {
+                dialog = null
+                filePick.launch(arrayOf("*/*"))
             },
             onDismiss = { dialog = null },
         )
@@ -703,6 +852,26 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
         )
     }
     viewing?.let { id -> ImageViewer(id, vm::fullImage, onClose = { viewing = null }) }
+    video?.let { a -> VideoPlayer(a, vm::attachmentBytes, onClose = { video = null }) }
+    file?.let { a ->
+        FileDialog(
+            a,
+            onOpen = {
+                file = null
+                scope.launch {
+                    val uri = vm.shareUri(a) ?: return@launch
+                    val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, a.mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    runCatching { context.startActivity(Intent.createChooser(view, a.name)) }
+                }
+            },
+            onSave = {
+                file = null
+                saving = a
+                saveTo.launch(a.name.ifEmpty { "file" })
+            },
+            onDismiss = { file = null },
+        )
+    }
     removing?.let { a ->
         RemoveAttachmentDialog(onConfirm = { removing = null; selected = null; vm.removeAttachment(a) }, onDismiss = { removing = null })
     }
@@ -724,6 +893,8 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
         )
     }
 }
+
+private fun join(vararg parts: String) = parts.filter { it.isNotEmpty() }.joinToString("\n")
 
 internal fun EntrySummary.displayTitle(context: Context) =
     title.ifBlank { previewPlain(preview.lineSequence().firstOrNull().orEmpty()) }.ifBlank { context.getString(R.string.untitled) }
@@ -867,7 +1038,14 @@ private fun granted(context: Context, permission: String) =
     ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
 
 @Composable
-private fun AttachDialog(onCamera: () -> Unit, onGallery: () -> Unit, onVoice: () -> Unit, onDismiss: () -> Unit) {
+private fun AttachDialog(
+    onCamera: () -> Unit,
+    onGallery: () -> Unit,
+    onVoice: () -> Unit,
+    onVideo: () -> Unit,
+    onFile: () -> Unit,
+    onDismiss: () -> Unit,
+) {
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = { Icon(AttachIcon, null) },
@@ -877,8 +1055,16 @@ private fun AttachDialog(onCamera: () -> Unit, onGallery: () -> Unit, onVoice: (
                 AttachRow(CameraIcon, R.string.attach_camera, onCamera)
                 AttachRow(ImageIcon, R.string.attach_gallery, onGallery)
                 AttachRow(MicIcon, R.string.attach_voice, onVoice)
+                AttachRow(VideoIcon, R.string.attach_video, onVideo)
+                AttachRow(FileIcon, R.string.attach_file, onFile)
                 Spacer(Modifier.height(8.dp))
                 Text(stringResource(R.string.attach_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    stringResource(R.string.attach_limit, app.palimpsest.FilePrep.MAX_MB),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },

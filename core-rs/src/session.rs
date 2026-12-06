@@ -64,6 +64,8 @@ pub struct EntrySummary {
     pub trashed_ms: Option<i64>,
     pub attachments: Vec<AttachmentInfo>,
     pub tags: Vec<String>,
+    /// Only in search results: the body around a match the title and preview do not show.
+    pub snippet: Option<Snippet>,
 }
 
 /// A Markdown link `[text](note:<id>)` or `[text](folder:<id>)` from an entry or a folder
@@ -125,6 +127,16 @@ fn strip_links(line: &str) -> String {
 fn preview_line(line: &str) -> Option<String> {
     let t = line.trim();
     if t.starts_with("```") {
+        return None;
+    }
+    // A toggle (`<details>`): its summary as `▸ summary`, the tags themselves go.
+    let lower = t.to_ascii_lowercase();
+    if let (Some(open), true) = (lower.find("<summary>"), lower.ends_with("</summary>")) {
+        let summary = &t[open + "<summary>".len()..t.len() - "</summary>".len()];
+        let summary = summary.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+        return Some(format!("▸ {}", strip_links(summary.trim())));
+    }
+    if lower.starts_with("<details") || lower == "</details>" {
         return None;
     }
     // A table row `| a | b |` becomes `a · b`; the `|---|:-:|` line under the header goes.
@@ -216,6 +228,8 @@ pub struct AttachmentInfo {
     pub duration_ms: i64,
     pub width: i32,
     pub height: i32,
+    /// The file's name, for attached files; empty for photos and voice notes.
+    pub name: String,
 }
 
 fn info(r: &AttachmentRef) -> AttachmentInfo {
@@ -227,7 +241,14 @@ fn info(r: &AttachmentRef) -> AttachmentInfo {
         duration_ms: r.duration_ms as i64,
         width: r.width as i32,
         height: r.height as i32,
+        name: r.name.clone(),
     }
+}
+
+/// A file name as it may be stored: no path, no control characters, at most 200 characters.
+fn clean_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    base.chars().filter(|c| !c.is_control()).take(200).collect::<String>().trim().to_owned()
 }
 
 fn infos(p: &PutOp) -> Vec<AttachmentInfo> {
@@ -336,6 +357,9 @@ pub(crate) struct Inner {
     pub healed: u32,
     /// Part nonces per BLOB seed, derived once.
     nonce_cache: HashMap<Id, Vec<Nonce>>,
+    /// Heads of entries edited on two devices apart, with the attachments and tags of the
+    /// other versions merged in (see [Inner::merge_concurrent]); what [Inner::put_head] shows.
+    merged: HashMap<Id, PutOp>,
     /// KEYWRAPs this vault's log revokes (spec §11.4); their REVOKE ops are never purged.
     pub revoked: HashSet<Id>,
 }
@@ -376,6 +400,130 @@ fn preview(body: &str) -> String {
         .take(4)
         .collect();
     lines.join("\n").chars().take(240).collect()
+}
+
+/// Three-way merge of two lists of items known by `key`: what both have, plus what either
+/// added since `base`. Order: `ours`, then what only `theirs` added. Items without a key stay
+/// in `ours` as they are.
+fn merge3<T: Clone, K: PartialEq>(ours: &[T], theirs: &[T], base: &[T], key: impl Fn(&T) -> Option<K>) -> Vec<T> {
+    let has = |list: &[T], k: &K| list.iter().any(|x| key(x).as_ref() == Some(k));
+    let mut out: Vec<T> = ours
+        .iter()
+        .filter(|x| key(x).is_none_or(|k| has(theirs, &k) || !has(base, &k)))
+        .cloned()
+        .collect();
+    for x in theirs {
+        if let Some(k) = key(x) {
+            if !has(&out, &k) && !has(ours, &k) && !has(base, &k) {
+                out.push(x.clone());
+            }
+        }
+    }
+    out
+}
+
+/// A bit of the body around a search match, for results whose title and preview do not show
+/// where the words are.
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct Snippet {
+    /// One line of the body as the preview would show it, cut around the match, with "…" where cut.
+    pub text: String,
+    /// The matched words in `text`, as `[start, end)` pairs of UTF-16 offsets (Kotlin string indices).
+    pub marks: Vec<u32>,
+}
+
+/// Characters of context kept before and after the match.
+const SNIPPET_BEFORE: usize = 40;
+const SNIPPET_AFTER: usize = 100;
+
+/// [fold] of `s`, with, for each char of `s`, its folded byte range and its own byte range.
+fn fold_spans(s: &str) -> (String, Vec<(usize, usize, usize, usize)>) {
+    let mut out = String::with_capacity(s.len());
+    let mut spans = Vec::with_capacity(s.len());
+    let mut buf = [0u8; 4];
+    for (at, c) in s.char_indices() {
+        let start = out.len();
+        out.push_str(&fold(c.encode_utf8(&mut buf)));
+        spans.push((start, out.len(), at, at + c.len_utf8()));
+    }
+    (out, spans)
+}
+
+/// Byte ranges of `s` where any of `words` matches (folded), sorted and merged.
+fn match_ranges(s: &str, words: &[&str]) -> Vec<(usize, usize)> {
+    let (folded, spans) = fold_spans(s);
+    let mut hits = Vec::new();
+    for w in words.iter().filter(|w| !w.is_empty()) {
+        for (a, _) in folded.match_indices(w) {
+            let b = a + w.len();
+            let first = spans.iter().find(|sp| sp.1 > a);
+            let last = spans.iter().rev().find(|sp| sp.0 < b);
+            if let (Some(first), Some(last)) = (first, last) {
+                hits.push((first.2, last.3));
+            }
+        }
+    }
+    hits.sort();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for h in hits {
+        match merged.last_mut() {
+            Some(m) if h.0 <= m.1 => m.1 = m.1.max(h.1),
+            _ => merged.push(h),
+        }
+    }
+    merged
+}
+
+/// `line` cut to a window around the byte range `hit`, the window starting at a word.
+fn cut_around(line: &str, hit: (usize, usize), words: &[&str]) -> Snippet {
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let first = chars.iter().position(|(at, _)| *at >= hit.0).unwrap_or(0);
+    let last = chars.iter().position(|(at, _)| *at >= hit.1).unwrap_or(chars.len());
+    let mut start = first.saturating_sub(SNIPPET_BEFORE);
+    if start > 0 {
+        // Begin after a space, so no word is shown cut.
+        if let Some(sp) = chars[start..first].iter().position(|(_, c)| c.is_whitespace()) {
+            start += sp + 1;
+        }
+    }
+    let mut end = (last + SNIPPET_AFTER).min(chars.len());
+    if end < chars.len() {
+        if let Some(sp) = chars[last..end].iter().rposition(|(_, c)| c.is_whitespace()) {
+            end = last + sp;
+        }
+    }
+    let byte = |i: usize| chars.get(i).map_or(line.len(), |c| c.0);
+    let body = line[byte(start)..byte(end)].trim();
+    let text = format!("{}{}{}", if start > 0 { "…" } else { "" }, body, if end < chars.len() { "…" } else { "" });
+    let utf16 = |b: usize| text[..b].encode_utf16().count() as u32;
+    let marks = match_ranges(&text, words).into_iter().flat_map(|(a, b)| [utf16(a), utf16(b)]).collect();
+    Snippet { text, marks }
+}
+
+/// The first body line holding a search word that the title and preview do not show,
+/// cut around it; None when the list card already shows every word.
+fn snippet(title: &str, body: &str, words: &[&str]) -> Option<Snippet> {
+    let shown = Zeroizing::new(fold(&format!("{title}\n{}", preview(body))));
+    let hidden: Vec<&str> = words.iter().copied().filter(|w| !shown.contains(w)).collect();
+    if hidden.is_empty() {
+        return None;
+    }
+    for raw in body.lines() {
+        let raw = raw.trim();
+        if raw.starts_with("![") && raw.contains("](att:") && raw.ends_with(')') {
+            continue;
+        }
+        let aligned = raw.strip_prefix(":-: ").or_else(|| raw.strip_prefix("--: ")).unwrap_or(raw);
+        // As the preview shows the line; the line itself when the word is in a link target
+        // or a marker the preview drops.
+        let shown_line = preview_line(aligned).filter(|l| !l.trim().is_empty());
+        for line in shown_line.iter().map(String::as_str).chain([raw]) {
+            if let Some(&hit) = match_ranges(line, &hidden).first() {
+                return Some(cut_around(line, hit, words));
+            }
+        }
+    }
+    None
 }
 
 impl Inner {
@@ -440,6 +588,7 @@ impl Inner {
             pad_r,
             healed: 0,
             nonce_cache: HashMap::new(),
+            merged: HashMap::new(),
             revoked,
         };
         inner.healed = inner.heal_erased_attachments(heap, cipher)?;
@@ -453,11 +602,59 @@ impl Inner {
     }
 
     fn put_head(&self, entry_id: &Id) -> Option<&PutOp> {
+        if let Some(p) = self.merged.get(entry_id) {
+            return Some(p);
+        }
         let head = self.state.entries.get(entry_id)?.head;
         match self.ops.get(&head)? {
             Op::Put(p) => Some(p),
             Op::Delete(_) => None,
         }
+    }
+
+    /// Entries with concurrent versions (edited on two devices apart, then merged) whose
+    /// attachments or tags differ: the shown head with those of the other versions merged in,
+    /// so the next revision, which replaces every version, loses none of them (spec §7.1).
+    /// Three-way against the latest common ancestor still in the log: something one side
+    /// removed since then stays removed. With the ancestor purged, the union: a removed photo
+    /// may come back, an added one is never lost.
+    fn merge_concurrent(&self) -> HashMap<Id, PutOp> {
+        let mut out = HashMap::new();
+        for (id, heads) in &self.state.entries {
+            if heads.others.is_empty() {
+                continue;
+            }
+            let Some(Op::Put(head)) = self.ops.get(&heads.head) else { continue };
+            if head.entry_type == ENTRY_SETTINGS {
+                continue;
+            }
+            let mut atts: Vec<Field> = head.unknown.iter().filter(|f| f.tag == T_ATTACHMENT).cloned().collect();
+            let mut tags = head.tags.clone();
+            for o in &heads.others {
+                let Some(Op::Put(other)) = self.ops.get(o) else { continue };
+                let base = head
+                    .supersedes
+                    .intersection(&other.supersedes)
+                    .filter_map(|b| match self.ops.get(b) {
+                        Some(Op::Put(p)) => Some(p),
+                        _ => None,
+                    })
+                    .max_by_key(|p| (p.hlc, p.session_id));
+                let seed = |f: &Field| AttachmentRef::decode(&f.value).map(|r| r.seed);
+                let fields = |p: &PutOp| p.unknown.iter().filter(|f| f.tag == T_ATTACHMENT).cloned().collect::<Vec<_>>();
+                atts = merge3(&atts, &fields(other), &base.map(fields).unwrap_or_default(), seed);
+                tags = merge3(&tags, &other.tags, &base.map(|b| b.tags.clone()).unwrap_or_default(), |t: &String| Some(fold(t)));
+            }
+            let same_atts = head.unknown.iter().filter(|f| f.tag == T_ATTACHMENT).map(|f| &f.value).eq(atts.iter().map(|f| &f.value));
+            if same_atts && tags == head.tags {
+                continue;
+            }
+            let mut p = head.clone();
+            p.unknown = head.unknown.iter().filter(|f| f.tag != T_ATTACHMENT).cloned().chain(atts).collect();
+            p.tags = tags;
+            out.insert(*id, p);
+        }
+        out
     }
 
     fn commit(&mut self, heap: &Heap, cipher: &BlockCipher, op: Op) -> Result<()> {
@@ -578,6 +775,7 @@ impl Inner {
         duration_ms: u64,
         width: u32,
         height: u32,
+        name: &str,
     ) -> Result<AttachmentInfo> {
         self.keys()?;
         if data.is_empty() || data.len() > MAX_ATTACHMENT_BYTES || thumbnail.is_some_and(|t| t.len() > MAX_ATTACHMENT_BYTES) {
@@ -603,6 +801,7 @@ impl Inner {
             duration_ms,
             width,
             height,
+            name: clean_name(name),
         };
         let mut unknown = prev.unknown.clone();
         unknown.push(r.field());
@@ -678,6 +877,7 @@ impl Inner {
 
     fn recompute(&mut self, heap: &Heap, cipher: &BlockCipher) -> Result<()> {
         self.state = State::compute(&self.ops);
+        self.merged = self.merge_concurrent();
         self.purge_dead(heap, cipher, false).map(|_| ())
     }
 
@@ -1137,6 +1337,7 @@ impl Inner {
         self.ops.clear();
         self.op_blocks.clear();
         self.state = State::default();
+        self.merged.clear();
         result
     }
 
@@ -1283,6 +1484,7 @@ impl Inner {
             trashed_ms: trashed_ms(p).map(|t| t as i64),
             attachments: infos(p),
             tags: p.tags.clone(),
+            snippet: None,
         }
     }
 
@@ -1477,7 +1679,10 @@ impl Inner {
                 let text = Zeroizing::new(fold(&format!("{}\n{}", p.title, p.body)));
                 text_words.iter().all(|w| text.contains(w.as_str()))
             })
-            .map(|p| self.summary(p))
+            .map(|p| {
+                let words: Vec<&str> = text_words.iter().map(|w| w.as_str()).collect();
+                EntrySummary { snippet: snippet(&p.title, &p.body, &words), ..self.summary(p) }
+            })
             .collect()
     }
 
@@ -1692,7 +1897,8 @@ impl Session {
         inner.delete_many(&heap, &self.shared.cipher, &ids)
     }
 
-    /// Attaches a file to an existing entry. `thumbnail` is a small preview for images.
+    /// Attaches a file to an existing entry. `thumbnail` is a small preview for images and
+    /// videos; `name` is the file's name for attached files, empty otherwise.
     #[allow(clippy::too_many_arguments)]
     pub fn add_attachment(
         &self,
@@ -1703,6 +1909,7 @@ impl Session {
         duration_ms: i64,
         width: i32,
         height: i32,
+        name: String,
     ) -> Result<AttachmentInfo> {
         let id = id_arg(&entry_id)?;
         let data = Zeroizing::new(data);
@@ -1718,6 +1925,7 @@ impl Session {
             duration_ms.max(0) as u64,
             width.max(0) as u32,
             height.max(0) as u32,
+            &name,
         )
     }
 

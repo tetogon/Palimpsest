@@ -37,7 +37,7 @@ fn primitives_match_libsodium() {
     let pw = v["password"].as_str().unwrap();
     assert_eq!(crypto::argon2id(pw.as_bytes(), &salt).unwrap().bytes()[..], h(&v, "argon2id")[..], "argon2id");
 
-    let pk = PasswordKeys::derive(pw, &salt).unwrap();
+    let pk = PasswordKeys::of(pw, &salt).unwrap();
     assert_eq!(pk.loc.bytes()[..], h(&v, "pw_loc")[..], "pw_loc");
     assert_eq!(pk.wrap.bytes()[..], h(&v, "pw_wrap")[..], "pw_wrap");
 
@@ -65,7 +65,7 @@ fn opens_reference_two_vault_container() {
     let (_tmp, path) = copy("two-vaults.bin");
     let c = Container::open_or_create(path).unwrap();
     for (pw, expected) in v["vaults"].as_object().unwrap() {
-        let s = c.unlock(pw.clone()).unwrap().unwrap_or_else(|| panic!("{pw} must open"));
+        let s = c.unlock(pw.clone(), None).unwrap().unwrap_or_else(|| panic!("{pw} must open"));
         let got = s.entries().unwrap();
         let want = expected.as_array().unwrap();
         assert_eq!(got.len(), want.len(), "{pw}: entry count");
@@ -80,7 +80,7 @@ fn opens_reference_two_vault_container() {
         s.lock().unwrap();
     }
     for pw in v["wrong_passwords"].as_array().unwrap() {
-        assert!(c.unlock(pw.as_str().unwrap().into()).unwrap().is_none());
+        assert!(c.unlock(pw.as_str().unwrap().into(), None).unwrap().is_none());
     }
 }
 
@@ -88,7 +88,7 @@ fn opens_reference_two_vault_container() {
 fn reference_armed_wipe_fires() {
     let (_tmp, path) = copy("armed-wipe.bin");
     let c = Container::open_or_create(path).unwrap();
-    let titles = |pw: &str| c.unlock(pw.into()).unwrap().map(|s| s.entries().unwrap().into_iter().map(|e| e.title).collect::<Vec<_>>());
+    let titles = |pw: &str| c.unlock(pw.into(), None).unwrap().map(|s| s.entries().unwrap().into_iter().map(|e| e.title).collect::<Vec<_>>());
     assert_eq!(titles("R").unwrap(), ["real entry"]);
     assert_eq!(titles("D").unwrap(), ["decoy entry"]);
     assert!(titles("R").is_none());

@@ -5,7 +5,7 @@ use crate::crypto::{random_below, random_bytes, Key};
 use crate::format::*;
 use crate::frame::{Frame, Kind};
 use crate::heap::Heap;
-use crate::keys::{locator, BlockCipher, PasswordKeys, VaultKeys};
+use crate::keys::{self, locator, BlockCipher, PasswordKeys, VaultKeys};
 use crate::session::{random_id, Inner, Session};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -65,6 +65,16 @@ pub enum MergeResult {
     TooLarge { blocks: u32 },
 }
 
+/// What a copy of this container lacks once it has been merged in here (see
+/// [Container::sync_patch]).
+#[derive(uniffi::Record, Debug, PartialEq, Eq)]
+pub struct SyncPatch {
+    /// Blocks of the copy to overwrite in place: erased or shredded here since it was written.
+    pub overwrites: u32,
+    /// Blocks to add at its end.
+    pub appends: u32,
+}
+
 /// Blocks read and appended at once by [Container::merge_from]: 1 MiB.
 const MERGE_BATCH: usize = 256;
 
@@ -83,8 +93,8 @@ pub enum ImportResult {
 /// container, and replacing cannot be undone. False, and nothing touched, otherwise. No
 /// Container for `path` may be in use.
 #[uniffi::export]
-pub fn restore_container(path: String, source: String, password: String) -> Result<bool> {
-    if !backup_opens(source.clone(), password)? {
+pub fn restore_container(path: String, source: String, password: String, keyfile: Option<Vec<u8>>) -> Result<bool> {
+    if !backup_opens(source.clone(), password, keyfile)? {
         return Ok(false);
     }
     Heap::new(path).replace_with(std::path::Path::new(&source))?;
@@ -94,16 +104,37 @@ pub fn restore_container(path: String, source: String, password: String) -> Resu
 /// Whether `password` opens a vault in the container file `source`, for checking a backup
 /// before anything is locked or replaced. Errors with Invalid if the file cannot be a container.
 #[uniffi::export]
-pub fn backup_opens(source: String, password: String) -> Result<bool> {
+pub fn backup_opens(source: String, password: String, keyfile: Option<Vec<u8>>) -> Result<bool> {
     let password = Zeroizing::new(password);
+    let keyfile = keyfile_arg(keyfile)?;
     let len = std::fs::metadata(&source)?.len();
     if len < 2 * BLOCK_SIZE as u64 || len % BLOCK_SIZE as u64 != 0 {
         return Err(CoreError::Invalid("not a container".into()));
     }
     let src = Heap::new(&source);
     let salt = src.read_salt()?;
-    let pk = PasswordKeys::derive(&password, &salt)?;
+    let pk = PasswordKeys::derive(&password, keyfile.as_deref(), &salt)?;
     Ok(find_keywrap(&src, &BlockCipher::new(&salt), &pk, &src.read_nonces()?)?.is_some())
+}
+
+/// The digest to pass as `keyfile` wherever a password is asked for: BLAKE2b-256 of the
+/// file's first MiB (spec §3.1). The app reads at most that much. Errors on an empty file.
+#[uniffi::export]
+pub fn keyfile_digest(file_head: Vec<u8>) -> Result<Vec<u8>> {
+    let head = Zeroizing::new(file_head);
+    if head.is_empty() {
+        return Err(CoreError::Invalid("empty key file".into()));
+    }
+    Ok(keys::keyfile_digest(&head).to_vec())
+}
+
+fn keyfile_arg(keyfile: Option<Vec<u8>>) -> Result<Option<Zeroizing<[u8; 32]>>> {
+    keyfile
+        .map(|d| {
+            let d = Zeroizing::new(d);
+            <[u8; 32]>::try_from(d.as_slice()).map(Zeroizing::new).map_err(|_| CoreError::Invalid("key file digest must be 32 bytes".into()))
+        })
+        .transpose()
 }
 
 /// Immutable per-container data plus the file, behind one lock so a session and the
@@ -219,8 +250,9 @@ fn new_vault(heap: &Heap, cipher: &BlockCipher, pk: &PasswordKeys) -> Result<Inn
 }
 
 impl Container {
-    fn derive(&self, password: &str) -> Result<PasswordKeys> {
-        Ok(PasswordKeys::derive(password, &self.shared.salt)?)
+    fn derive(&self, password: &str, keyfile: Option<Vec<u8>>) -> Result<PasswordKeys> {
+        let keyfile = keyfile_arg(keyfile)?;
+        Ok(PasswordKeys::derive(password, keyfile.as_deref(), &self.shared.salt)?)
     }
 
     fn session(&self, inner: Inner) -> Arc<Session> {
@@ -249,9 +281,9 @@ impl Container {
 
     /// The session, or None if no vault opens with this password. An armed wipe rule
     /// (spec §10.1) shreds its target and removes itself before the session is returned.
-    pub fn unlock(&self, password: String) -> Result<Option<Arc<Session>>> {
+    pub fn unlock(&self, password: String, keyfile: Option<Vec<u8>>) -> Result<Option<Arc<Session>>> {
         let password = Zeroizing::new(password);
-        let pk = self.derive(&password)?;
+        let pk = self.derive(&password, keyfile)?;
         let heap = guard(&self.shared.heap)?;
         let cipher = &self.shared.cipher;
         let nonces = heap.read_nonces()?;
@@ -303,9 +335,9 @@ impl Container {
     }
 
     /// None if the password already opens a vault (spec §11.2).
-    pub fn create_vault(&self, password: String) -> Result<Option<Arc<Session>>> {
+    pub fn create_vault(&self, password: String, keyfile: Option<Vec<u8>>) -> Result<Option<Arc<Session>>> {
         let password = Zeroizing::new(password);
-        let pk = self.derive(&password)?;
+        let pk = self.derive(&password, keyfile)?;
         let heap = guard(&self.shared.heap)?;
         let cipher = &self.shared.cipher;
         if find_keywrap(&heap, cipher, &pk, &heap.read_nonces()?)?.is_some() {
@@ -333,7 +365,7 @@ impl Container {
         src.keys()?;
         let theap = guard(&target.shared.heap)?;
         let tcipher = &target.shared.cipher;
-        let mut copy = new_vault(&theap, tcipher, &target.derive(&password)?)?;
+        let mut copy = new_vault(&theap, tcipher, &target.derive(&password, None)?)?;
         let n = copy.import_from(&theap, tcipher, &mut src, &heap, &self.shared.cipher)?;
         copy.close(&theap, tcipher)?;
         Ok(n)
@@ -344,8 +376,15 @@ impl Container {
     /// (spec §11.7). `current` is the app's open session; if it is that vault, it is used so
     /// it sees the new entries. Wipe rules do not fire. `source` gets written to (purge,
     /// chaff): pass a copy.
-    pub fn import_vault(&self, source: String, password: String, current: Option<Arc<Session>>) -> Result<ImportResult> {
+    pub fn import_vault(
+        &self,
+        source: String,
+        password: String,
+        keyfile: Option<Vec<u8>>,
+        current: Option<Arc<Session>>,
+    ) -> Result<ImportResult> {
         let password = Zeroizing::new(password);
+        let kf = keyfile_arg(keyfile.clone())?;
         let src_heap = Heap::new(&source);
         if !src_heap.exists() {
             return Ok(ImportResult::NotFound);
@@ -354,12 +393,12 @@ impl Container {
         let src_salt = src_heap.read_salt()?;
         let src_cipher = BlockCipher::new(&src_salt);
         let src_nonces = src_heap.read_nonces()?;
-        let Some(kw) = find_keywrap(&src_heap, &src_cipher, &PasswordKeys::derive(&password, &src_salt)?, &src_nonces)? else {
+        let Some(kw) = find_keywrap(&src_heap, &src_cipher, &PasswordKeys::derive(&password, kf.as_deref(), &src_salt)?, &src_nonces)? else {
             return Ok(ImportResult::NotFound);
         };
         let mut src = Inner::load(&src_heap, &src_cipher, kw.vault_id, kw.block_index, kw.v, &src_nonces)?;
 
-        let pk = self.derive(&password)?;
+        let pk = self.derive(&password, keyfile)?;
         let heap = guard(&self.shared.heap)?;
         let cipher = &self.shared.cipher;
         let nonces = heap.read_nonces()?;
@@ -390,10 +429,19 @@ impl Container {
 
     /// New KEYWRAP with the same V and a REVOKE_KEYWRAP of the old one in the vault's log; the old
     /// block is overwritten with chaff (spec §11.4).
-    pub fn change_password(&self, session: Arc<Session>, old: String, new: String) -> Result<ChangePasswordResult> {
+    /// A key file is added, changed or removed the same way: `old_keyfile` is what opens the
+    /// vault now, `new_keyfile` what will.
+    pub fn change_password(
+        &self,
+        session: Arc<Session>,
+        old: String,
+        old_keyfile: Option<Vec<u8>>,
+        new: String,
+        new_keyfile: Option<Vec<u8>>,
+    ) -> Result<ChangePasswordResult> {
         let (old, new) = (Zeroizing::new(old), Zeroizing::new(new));
-        let old_pk = self.derive(&old)?;
-        let new_pk = self.derive(&new)?;
+        let old_pk = self.derive(&old, old_keyfile)?;
+        let new_pk = self.derive(&new, new_keyfile)?;
         let heap = guard(&self.shared.heap)?;
         let mut inner = guard(&session.inner)?;
         inner.keys()?;
@@ -415,9 +463,9 @@ impl Container {
 
     /// Arms a one-shot rule in `session`'s vault: on its next unlock the vault opened by
     /// `target_password` is shredded. Only the target's locators are stored, never its keys.
-    pub fn arm_wipe(&self, session: Arc<Session>, target_password: String) -> Result<ArmWipeResult> {
+    pub fn arm_wipe(&self, session: Arc<Session>, target_password: String, target_keyfile: Option<Vec<u8>>) -> Result<ArmWipeResult> {
         let target_password = Zeroizing::new(target_password);
-        let pk = self.derive(&target_password)?;
+        let pk = self.derive(&target_password, target_keyfile)?;
         let heap = guard(&self.shared.heap)?;
         let mut inner = guard(&session.inner)?;
         inner.keys()?;
@@ -504,6 +552,71 @@ impl Container {
             append_shuffled(&heap, blocks)?;
         }
         Ok(MergeResult::Merged { blocks: n })
+    }
+
+    /// What turns `remote`, a copy of this container already merged in here
+    /// ([Container::merge_from]), into a copy with the same blocks as this one, so that a sync
+    /// writes a few blocks instead of the whole container (spec §7.3). Written to the file
+    /// `patch` as records of a u64 little-endian byte offset into `remote` and the 4096-byte
+    /// block to write there: overwrites first, then the appends, in order, from its end.
+    ///
+    /// A block is known by the random part of its nonce; one that changed here (erased,
+    /// shredded) keeps that part but never its whole nonce, so the nonces alone say what
+    /// differs. None when `remote` is no whole copy (a torn tail), holds blocks that are not
+    /// here (merge it first), or would have most of its blocks overwritten: then write the
+    /// whole container.
+    pub fn sync_patch(&self, remote: String, patch: String) -> Result<Option<SyncPatch>> {
+        let src = Heap::new(&remote);
+        if !src.exists() || std::fs::metadata(&remote)?.len() % BLOCK_SIZE as u64 != 0 {
+            return Ok(None);
+        }
+        if src.read_salt()? != self.shared.salt {
+            return Err(CoreError::Invalid("not a copy of this container".into()));
+        }
+        let heap = guard(&self.shared.heap)?;
+        let r = |n: &Nonce| -> [u8; R_LEN] { n[..R_LEN].try_into().expect("16 bytes") };
+        let ours = heap.read_nonces()?;
+        let theirs = src.read_nonces()?;
+        let mut here: std::collections::HashMap<[u8; R_LEN], u32> = std::collections::HashMap::new();
+        for (i, n) in ours.iter().enumerate() {
+            here.entry(r(n)).or_insert(i as u32);
+        }
+        let mut overwrites: Vec<(u32, u32)> = Vec::new();
+        for (j, n) in theirs.iter().enumerate() {
+            let Some(&i) = here.get(&r(n)) else { return Ok(None) };
+            if ours[i as usize] != *n {
+                overwrites.push((j as u32, i));
+            }
+        }
+        if overwrites.len() * 2 > theirs.len() {
+            return Ok(None);
+        }
+        let there: std::collections::HashSet<[u8; R_LEN]> = theirs.iter().map(r).collect();
+        let mut added = std::collections::HashSet::new();
+        let appends: Vec<u32> = (0..ours.len() as u32)
+            .filter(|&i| !there.contains(&r(&ours[i as usize])) && added.insert(r(&ours[i as usize])))
+            .collect();
+        let offset = |j: u64| (j + 1) * BLOCK_SIZE as u64;
+        let mut out = std::io::BufWriter::with_capacity(1 << 16, std::fs::File::create(&patch)?);
+        let mut write = |at: u64, block: &[u8]| -> std::io::Result<()> {
+            use std::io::Write;
+            out.write_all(&at.to_le_bytes())?;
+            out.write_all(block)
+        };
+        for &(j, i) in &overwrites {
+            write(offset(j as u64), &heap.read_block(i)?)?;
+        }
+        // `appends` is sorted, and read_blocks hands blocks over in index order.
+        for (c, chunk) in appends.chunks(MERGE_BATCH).enumerate() {
+            let mut blocks = Vec::with_capacity(chunk.len());
+            heap.read_blocks(chunk, |_, b| blocks.push(b))?;
+            for (k, b) in blocks.iter().enumerate() {
+                write(offset((theirs.len() + c * MERGE_BATCH + k) as u64), b)?;
+            }
+        }
+        drop(write);
+        out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        Ok(Some(SyncPatch { overwrites: overwrites.len() as u32, appends: appends.len() as u32 }))
     }
 
     pub fn add_background_chaff(&self) -> Result<()> {

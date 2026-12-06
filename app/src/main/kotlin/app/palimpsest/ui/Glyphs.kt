@@ -205,3 +205,37 @@ fun noteColor(index: Int): Color? {
     val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     return Color((if (dark) DARK else LIGHT)[index - 1])
 }
+
+val KeyIcon = glyph(
+    "VpnKey",
+    "M12.65,10C11.83,7.67 9.61,6 7,6c-3.31,0 -6,2.69 -6,6s2.69,6 6,6c2.61,0 4.83,-1.67 5.65,-4H17v4h4v-4h2v-4H12.65z" +
+        "M7,14c-1.1,0 -2,-0.9 -2,-2s0.9,-2 2,-2 2,0.9 2,2 -0.9,2 -2,2z",
+)
+
+val VideoIcon = glyph(
+    "Videocam",
+    "M17,10.5V7c0,-0.55 -0.45,-1 -1,-1H4c-0.55,0 -1,0.45 -1,1v10c0,0.55 0.45,1 1,1h12c0.55,0 1,-0.45 1,-1v-3.5l4,4v-11l-4,4z",
+)
+
+val FileIcon = glyph(
+    "InsertDriveFile",
+    "M6,2c-1.1,0 -1.99,0.9 -1.99,2L4,20c0,1.1 0.89,2 1.99,2H18c1.1,0 2,-0.9 2,-2V8l-6,-6H6zM13,9V3.5L18.5,9H13z",
+)
+
+val ToggleClosedIcon = glyph("ArrowRight", "M10,17l5,-5 -5,-5v10z")
+
+val ToggleOpenIcon = glyph("ArrowDropDown", "M7,10l5,5 5,-5z")
+
+val DividerIcon = glyph("HorizontalRule", "M4,11h16v2H4z")
+
+val EventIcon = glyph(
+    "Event",
+    "M17,12h-5v5h5v-5zM16,1v2H8V1H6v2H5c-1.11,0 -1.99,0.9 -1.99,2L3,19c0,1.1 0.89,2 2,2h14c1.1,0 2,-0.9 2,-2V5" +
+        "c0,-1.1 -0.9,-2 -2,-2h-1V1h-2zM19,19H5V8h14v11z",
+)
+
+val OpenInNewIcon = glyph(
+    "OpenInNew",
+    "M19,19H5V5h7V3H5c-1.11,0 -2,0.9 -2,2v14c0,1.1 0.89,2 2,2h14c1.1,0 2,-0.9 2,-2v-7h-2v7z" +
+        "M14,3v2h3.59l-9.83,9.83 1.41,1.41L19,6.41V10h2V3h-7z",
+)

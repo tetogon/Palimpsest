@@ -59,6 +59,27 @@ pub fn kdf(master: &Key, subkey_id: u64, context: &[u8; 8]) -> Key {
     key
 }
 
+/// libsodium crypto_generichash without a key, 32-byte output.
+pub fn hash32(message: &[u8]) -> [u8; 32] {
+    let out = <blake2::Blake2b<U32> as blake2::Digest>::digest(message);
+    let mut r = [0u8; 32];
+    r.copy_from_slice(&out);
+    r
+}
+
+/// libsodium crypto_generichash with a 32-byte key and 32-byte output, over the
+/// concatenation of `parts`.
+pub fn keyed_hash32_of(key: &Key, parts: &[&[u8]]) -> Key {
+    let mut mac = <Blake2bMac<U32> as KeyInit>::new_from_slice(key.bytes()).expect("valid BLAKE2b key");
+    for p in parts {
+        Update::update(&mut mac, p);
+    }
+    let mut out = Mac::finalize(mac).into_bytes();
+    let k = Key::from_bytes(&out);
+    out.as_mut_slice().zeroize();
+    k
+}
+
 /// libsodium crypto_generichash with a 32-byte key and 16-byte output.
 pub fn keyed_hash16(key: &Key, message: &[u8]) -> [u8; 16] {
     keyed_hash16_of(key, &[message])

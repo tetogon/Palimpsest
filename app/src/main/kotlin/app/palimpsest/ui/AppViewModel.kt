@@ -1,5 +1,7 @@
 package app.palimpsest.ui
 
+import app.palimpsest.AttachmentProvider
+import app.palimpsest.FilePrep
 import android.app.Application
 import androidx.annotation.StringRes
 import androidx.lifecycle.AndroidViewModel
@@ -106,6 +108,10 @@ data class UiState(
     val tags: List<TagCount> = emptyList(),
     /** Notes shown from this folder only; null = all notes. */
     val folderFilter: String? = null,
+    /** While searching: results from this section only; null = every section. */
+    val searchKind: EntryKind? = null,
+    /** While searching: results from this folder and the folders in it only; null = anywhere. */
+    val searchFolder: String? = null,
     /** Just moved to the trash; the snackbar offers to undo it. */
     val justTrashed: List<String> = emptyList(),
     /** An attachment is being processed and encrypted. */
@@ -155,16 +161,29 @@ fun List<Folder>.path(id: String?): List<Folder> {
  * only the notes right in it: its subfolders are shown as cards.
  */
 fun UiState.visible(): List<EntrySummary> {
+    if (query.isNotBlank()) return searchResults().sortedWith(order())
     val list = entries.filter {
         it.kind == section && it.trashedMs == null &&
             (section != EntryKind.NOTE || folderFilter == null || it.folderId == folderFilter)
     }
-    val order = when (appSettings.sort) {
-        AppSettings.SortOrder.UPDATED -> compareByDescending<EntrySummary> { it.updatedMs }
-        AppSettings.SortOrder.CREATED -> compareByDescending { it.createdMs }
-        AppSettings.SortOrder.TITLE -> compareBy { it.title.ifBlank { previewPlain(it.preview) }.lowercase() }
+    return list.sortedWith(compareByDescending<EntrySummary> { it.pinned }.then(order()))
+}
+
+private fun UiState.order(): Comparator<EntrySummary> = when (appSettings.sort) {
+    AppSettings.SortOrder.UPDATED -> compareByDescending { it.updatedMs }
+    AppSettings.SortOrder.CREATED -> compareByDescending { it.createdMs }
+    AppSettings.SortOrder.TITLE -> compareBy { it.title.ifBlank { previewPlain(it.preview) }.lowercase() }
+}
+
+/**
+ * Matches of the search in its scope: [kind] (default: the chosen one, null = all) and the
+ * chosen folder with its subfolders. Only notes are in folders, so a folder means notes.
+ */
+fun UiState.searchResults(kind: EntryKind? = searchKind): List<EntrySummary> {
+    val inFolder = searchFolder?.let { folders.subtree(it) }
+    return entries.filter {
+        it.trashedMs == null && (kind == null || it.kind == kind) && (inFolder == null || it.folderId in inFolder)
     }
-    return list.sortedWith(compareByDescending<EntrySummary> { it.pinned }.then(order))
 }
 
 fun UiState.trashed(): List<EntrySummary> =
@@ -219,10 +238,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun unlock(password: String) {
+    fun unlock(password: String, keyfile: ByteArray?) {
         if (password.isEmpty()) return fail(R.string.password_empty)
         work {
-            if (!repo.unlock(password)) slowFail(R.string.wrong_password)
+            if (!repo.unlock(password, keyfile)) slowFail(R.string.wrong_password)
         }
     }
 
@@ -243,12 +262,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(appSettings = values) }
     }
 
-    fun createVault(password: String, repeat: String) {
+    fun createVault(password: String, repeat: String, keyfile: ByteArray?) {
         when {
             password.isEmpty() -> fail(R.string.password_empty)
             password != repeat -> fail(R.string.passwords_differ)
             // "Taken" tells that the password opens a vault: as slow as a wrong password.
-            else -> work { if (!repo.createVault(password)) slowFail(R.string.password_taken) }
+            else -> work { if (!repo.createVault(password, keyfile)) slowFail(R.string.password_taken) }
         }
     }
 
@@ -403,7 +422,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         it.copy(screen = Screen.Editor(Draft(null, kind, "", "", "", "", diaryDate = today, folderId = folder)))
     }
 
-    fun setSection(kind: EntryKind) = _ui.update { it.copy(section = kind, selection = emptySet()) }
+    fun setSection(kind: EntryKind) = _ui.update {
+        it.copy(section = kind, selection = emptySet(), searchKind = if (it.query.isNotBlank()) kind else it.searchKind)
+    }
+
+    /** Search scope: one section or all (null); a section also becomes the one shown after. */
+    fun setSearchKind(kind: EntryKind?) = _ui.update {
+        it.copy(searchKind = kind, section = kind ?: it.section, selection = emptySet())
+    }
+
+    /** Search scope: a folder with its subfolders, or anywhere (null). */
+    fun setSearchFolder(folderId: String?) = _ui.update {
+        it.copy(
+            searchFolder = folderId, selection = emptySet(),
+            searchKind = if (folderId != null) EntryKind.NOTE else it.searchKind,
+            section = if (folderId != null) EntryKind.NOTE else it.section,
+        )
+    }
 
     fun setFolderFilter(folderId: String?) = _ui.update { it.copy(folderFilter = folderId, selection = emptySet()) }
 
@@ -515,7 +550,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setQuery(query: String) {
         repo.touch()
-        _ui.update { it.copy(query = query) }
+        _ui.update {
+            // A new search looks everywhere, or in the folder being viewed and the ones in it.
+            if (it.query.isBlank() && query.isNotBlank()) {
+                val folder = if (it.section == EntryKind.NOTE) it.folderFilter else null
+                it.copy(query = query, searchKind = if (folder != null) EntryKind.NOTE else null, searchFolder = folder, selection = emptySet())
+            } else it.copy(query = query)
+        }
         viewModelScope.launch(Dispatchers.IO) {
             val session = repo.session.value ?: return@launch
             val found = runCatching { session.search(query) }.getOrNull() ?: return@launch
@@ -629,19 +670,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return id
     }
 
-    private fun attach(prepare: () -> Triple<ByteArray, ByteArray?, Triple<String, Long, Pair<Int, Int>>>) {
+    /** What goes into the container for one attachment. */
+    private class Upload(
+        val data: ByteArray,
+        val mime: String,
+        val thumbnail: ByteArray? = null,
+        val durationMs: Long = 0,
+        val width: Int = 0,
+        val height: Int = 0,
+        val name: String = "",
+    )
+
+    private fun attach(prepare: () -> Upload?) {
         _ui.update { it.copy(attaching = true) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val session = repo.session.value ?: return@launch
-                val (data, thumb, meta) = prepare()
-                val (mime, duration, size) = meta
+                val u = prepare() ?: return@launch
                 val id = ensureSaved(session) ?: return@launch
-                session.addAttachment(id, data, mime, thumb, duration, size.first, size.second)
-                data.fill(0)
+                session.addAttachment(id, u.data, u.mime, u.thumbnail, u.durationMs, u.width, u.height, u.name)
+                u.data.fill(0)
                 val list = session.entry(id)?.attachments.orEmpty()
                 editDraft { it.copy(attachments = list) }
                 refresh(session)
+            } catch (e: FilePrep.TooLarge) {
+                fail(R.string.file_too_large, FilePrep.MAX_MB.toString())
             } catch (e: Exception) {
                 fail(R.string.attachment_failed)
             } finally {
@@ -678,14 +731,64 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(cropping = null) }
         attach {
             val p = ImagePrep.finish(bitmap, crop)
-            Triple(p.jpeg, p.thumbnail, Triple("image/jpeg", 0L, p.width to p.height))
+            Upload(p.jpeg, "image/jpeg", p.thumbnail, width = p.width, height = p.height)
         }
     }
 
     fun cancelCrop() = _ui.update { it.copy(cropping = null) }
 
     fun attachVoice(audio: ByteArray, durationMs: Long) = attach {
-        Triple(audio, null, Triple("audio/aac", durationMs, 0 to 0))
+        Upload(audio, "audio/aac", durationMs = durationMs)
+    }
+
+    /** A video as it is (up to [FilePrep.MAX_BYTES]), with its first frame as the thumbnail. */
+    fun attachVideo(uri: Uri) = attach {
+        val f = FilePrep.read(getApplication(), uri)
+        val p = FilePrep.probe(f.bytes, video = true)
+        val mime = if (f.mime.startsWith("video/")) f.mime else "video/mp4"
+        Upload(f.bytes, mime, p?.thumbnail, p?.durationMs ?: 0, p?.width ?: 0, p?.height ?: 0, f.name)
+    }
+
+    /**
+     * Any file. Pictures go the way of photos instead (re-encoded, so their EXIF and location
+     * stay out), videos get a thumbnail, audio its length.
+     */
+    fun attachFile(uri: Uri) {
+        val type = getApplication<Application>().contentResolver.getType(uri).orEmpty()
+        when {
+            type.startsWith("image/") && type != "image/gif" && type != "image/svg+xml" -> attachFromGallery(uri)
+            type.startsWith("video/") -> attachVideo(uri)
+            else -> attach {
+                val f = FilePrep.read(getApplication(), uri)
+                val audio = f.mime.startsWith("audio/")
+                val duration = if (audio) FilePrep.probe(f.bytes, video = false)?.durationMs ?: 0 else 0
+                Upload(f.bytes, f.mime, durationMs = duration, name = f.name)
+            }
+        }
+    }
+
+    /** The decrypted bytes of an attachment; the caller zeroes them when done. */
+    suspend fun attachmentBytes(id: String): ByteArray? = withContext(Dispatchers.IO) {
+        runCatching { repo.session.value?.attachmentData(id) }.getOrNull()
+    }
+
+    /** A one-off content URI for opening [a] in another app; served from memory until the vault locks. */
+    suspend fun shareUri(a: AttachmentInfo): Uri? = withContext(Dispatchers.IO) {
+        runCatching {
+            val bytes = repo.session.value?.attachmentData(a.attachmentId) ?: return@runCatching null
+            AttachmentProvider.share(getApplication(), bytes, a.mime, a.name.ifEmpty { "file" })
+        }.getOrNull()
+    }
+
+    /** Writes a plain copy of [a] where the user chose. It leaves the vault unencrypted. */
+    fun saveAttachment(a: AttachmentInfo, uri: Uri) = work {
+        val bytes = repo.session.value?.attachmentData(a.attachmentId) ?: return@work
+        try {
+            getApplication<Application>().contentResolver.openOutputStream(uri, "wt")?.use { it.write(bytes) } ?: error("no output")
+        } finally {
+            bytes.fill(0)
+        }
+        done(R.string.file_saved)
     }
 
     fun removeAttachment(a: AttachmentInfo) = quiet {
@@ -880,7 +983,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun sync(uri: Uri, limit: UInt, fresh: Boolean = false): MergeResult {
-        val result = repo.syncWith({ resolver.openInputStream(uri) }, { resolver.openOutputStream(uri, "wt") }, limit, fresh)
+        val result = repo.syncWith(
+            { resolver.openInputStream(uri) }, { resolver.openOutputStream(uri, "wt") }, { resolver.openFileDescriptor(uri, "rw") }, limit, fresh,
+        )
         lastSync = SystemClock.elapsedRealtime()
         if (result is MergeResult.Merged && result.blocks > 0u) repo.session.value?.let { runCatching { refresh(it) } }
         return result
@@ -928,12 +1033,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         repo.session.value?.let(::showList)
     }
 
-    fun changePassword(old: String, new: String, repeat: String) {
+    /** Also adds, replaces or removes the key file: [oldKeyfile] opens the vault now, [newKeyfile] will. */
+    fun changePassword(old: String, oldKeyfile: ByteArray?, new: String, repeat: String, newKeyfile: ByteArray?) {
         when {
             old.isEmpty() || new.isEmpty() -> fail(R.string.password_empty)
             new != repeat -> fail(R.string.passwords_differ)
             else -> work {
-                when (repo.changePassword(old, new)) {
+                when (repo.changePassword(old, oldKeyfile, new, newKeyfile)) {
                     ChangePasswordResult.CHANGED -> done(R.string.password_changed)
                     ChangePasswordResult.WRONG_PASSWORD -> slowFail(R.string.wrong_password)
                     ChangePasswordResult.PASSWORD_TAKEN -> slowFail(R.string.password_taken)
@@ -942,10 +1048,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun armWipe(targetPassword: String) {
+    fun armWipe(targetPassword: String, keyfile: ByteArray?) {
         if (targetPassword.isEmpty()) return fail(R.string.password_empty)
         work {
-            when (repo.armWipe(targetPassword)) {
+            when (repo.armWipe(targetPassword, keyfile)) {
                 ArmWipeResult.ARMED -> {
                     _ui.update { it.copy(wipeArmed = true) }
                     done(R.string.wipe_armed)
@@ -977,10 +1083,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         done(R.string.backup_done)
     }
 
-    fun restore(uri: Uri, password: String) {
+    fun restore(uri: Uri, password: String, keyfile: ByteArray?) {
         if (password.isEmpty()) return fail(R.string.password_empty)
         work {
-            val ok = runCatching { resolver.openInputStream(uri)?.use { repo.restoreFrom(it, password) } ?: error("no input") }
+            val ok = runCatching { resolver.openInputStream(uri)?.use { repo.restoreFrom(it, password, keyfile) } ?: error("no input") }
             when {
                 ok.isFailure -> fail(if (ok.exceptionOrNull() is CoreException.Invalid) R.string.not_a_backup else R.string.error_generic)
                 ok.getOrNull() == false -> slowFail(R.string.restore_not_found)
@@ -989,10 +1095,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun importVault(uri: Uri, password: String) {
+    fun importVault(uri: Uri, password: String, keyfile: ByteArray?) {
         if (password.isEmpty()) return fail(R.string.password_empty)
         work {
-            val result = resolver.openInputStream(uri)?.use { repo.importVault(it, password) } ?: error("no input")
+            val result = resolver.openInputStream(uri)?.use { repo.importVault(it, password, keyfile) } ?: error("no input")
             when (result) {
                 is ImportResult.NotFound -> slowFail(R.string.import_not_found)
                 is ImportResult.Created -> done(R.string.import_created)
@@ -1085,6 +1191,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             folders = folders,
             tags = session.tags(),
             folderFilter = it.folderFilter?.takeIf { f -> folders.any { x -> x.folderId == f } },
+            searchFolder = it.searchFolder?.takeIf { f -> folders.any { x -> x.folderId == f } },
         )
     }
 

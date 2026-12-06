@@ -13,7 +13,43 @@ class DocTest {
             is DocText -> "T:" + it.text
             is DocPhoto -> "P:" + it.id.take(1) + "/" + it.side
             is DocTable -> "G:" + it.cells.joinToString(";") { r -> r.joinToString(",") }
+            is DocToggle -> "V:" + it.summary + "|" + it.body
         }
+    }
+
+    @Test
+    fun toggles() {
+        val body = "intro\n<details>\n<summary>Text &amp; more</summary>\n\nExample\n- [ ] task\n</details>\nafter"
+        val doc = Doc.parse(body)
+        assertEquals(listOf("T:intro", "V:Text & more|Example\n- [ ] task", "T:after"), texts(doc))
+        assertEquals(body, Doc.serialize(doc))
+        // One line, open; a nested toggle stays inside the body as text.
+        val nested = "<details open><summary>Out</summary>\n<details>\n<summary>In</summary>\n</details>\n</details>"
+        assertEquals(listOf("T:", "V:Out|<details>\n<summary>In</summary>\n</details>", "T:"), texts(Doc.parse(nested)))
+        // No closing tag, or a toggle inside code: plain text.
+        assertEquals(listOf("T:<details>\n<summary>x</summary>\nbody"), texts(Doc.parse("<details>\n<summary>x</summary>\nbody")))
+        assertEquals(1, Doc.parse("```\n<details>\n<summary>x</summary>\n</details>\n```").size)
+        // An empty toggle, and "<" in a summary survives the round trip.
+        val made = listOf(DocText(1, "a"), DocToggle(2, "a < b", ""), DocText(3, ""))
+        assertEquals("a\n<details>\n<summary>a &lt; b</summary>\n</details>", Doc.serialize(made))
+        assertEquals("V:a < b|", texts(Doc.parse(Doc.serialize(made)))[1])
+    }
+
+    @Test
+    fun unwrapping_a_toggle_joins_its_text_with_the_texts_around_it() {
+        val doc = listOf(DocText(1, "before"), DocToggle(2, "sum", "body"), DocText(3, "after"))
+        val (out, focus) = Doc.unwrap(doc, 2)
+        assertEquals(listOf("T:before\nsum\nbody\nafter"), texts(out))
+        assertEquals(FocusRequest(1, 7), focus)
+    }
+
+    @Test
+    fun insert_menu_finds_items_by_label_and_english_words() {
+        assertEquals(true, InsertItem.TOGGLE.matches("Сворачиваемый список", "сво"))
+        assertEquals(true, InsertItem.TOGGLE.matches("Сворачиваемый список", "tog"))
+        assertEquals(true, InsertItem.H1.matches("Heading 1", "h1"))
+        assertEquals(false, InsertItem.H1.matches("Heading 1", "video"))
+        assertEquals(true, InsertItem.TASKS.matches("Checklist", ""))
     }
 
     @Test

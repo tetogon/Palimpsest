@@ -223,7 +223,7 @@ pub fn seeds() -> Vec<(&'static str, &'static str, Vec<u8>)> {
             unknown,
         })
     };
-    let att = AttachmentRef { seed: [8; 16], parts: 1, size: 5, mime: "image/jpeg".into(), thumb: None, duration_ms: 0, width: 2, height: 2 };
+    let att = AttachmentRef { seed: [8; 16], parts: 1, size: 5, mime: "image/jpeg".into(), thumb: None, duration_ms: 0, width: 2, height: 2, name: String::new() };
     let folder = put(1, ENTRY_FOLDER, "", vec![]);
     let note = put(2, ENTRY_NOTE, "# Title\n**bold** [link](note:41414141414141414141414141414141)", vec![
         tlv::Field { tag: T_FOLDER, value: vec![0x41; 16] },

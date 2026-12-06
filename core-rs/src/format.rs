@@ -21,6 +21,10 @@ pub const MAX_BLOB_PARTS: u32 = 65_536;
 pub const AAD_PREFIX: &[u8] = b"plmp1-block";
 pub const CTX_PW: &[u8; 8] = b"plmp1-pw";
 pub const CTX_VK: &[u8; 8] = b"plmp1-vk";
+/// Mixed with the key file's digest into the password key (spec §3.1).
+pub const CTX_KF: &[u8] = b"plmp1-keyfile";
+/// Only this much of a key file counts, as in VeraCrypt: any file can be one, however large.
+pub const KEYFILE_HEAD: usize = 1024 * 1024;
 
 pub const ENTRY_DIARY: u8 = 1;
 pub const ENTRY_NOTE: u8 = 2;

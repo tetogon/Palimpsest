@@ -33,11 +33,11 @@ impl Fixture {
 }
 
 fn create(c: &Container, pw: &str) -> Arc<Session> {
-    c.create_vault(pw.into()).unwrap().expect("password free")
+    c.create_vault(pw.into(), None).unwrap().expect("password free")
 }
 
 fn unlock(c: &Container, pw: &str) -> Option<Arc<Session>> {
-    c.unlock(pw.into()).unwrap()
+    c.unlock(pw.into(), None).unwrap()
 }
 
 fn titles(s: &Session) -> Vec<String> {
@@ -68,7 +68,7 @@ fn wrong_password_opens_nothing_and_password_cannot_be_reused() {
     let c = f.open();
     create(&c, "right").lock().unwrap();
     assert!(unlock(&c, "wrong").is_none());
-    assert!(c.create_vault("right".into()).unwrap().is_none());
+    assert!(c.create_vault("right".into(), None).unwrap().is_none());
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn armed_wipe_fires_once_and_decoy_keeps_working() {
     let c = f.open();
     two_vaults(&c);
     let d = unlock(&c, "D").unwrap();
-    assert_eq!(c.arm_wipe(d.clone(), "R".into()).unwrap(), ArmWipeResult::Armed);
+    assert_eq!(c.arm_wipe(d.clone(), "R".into(), None).unwrap(), ArmWipeResult::Armed);
     assert!(d.wipe_armed().unwrap());
     d.lock().unwrap();
     assert_eq!(titles(&unlock(&c, "R").unwrap()), ["secret"]); // opening R does not fire it
@@ -135,9 +135,9 @@ fn disarm_and_validation() {
     let c = f.open();
     two_vaults(&c);
     let d = unlock(&c, "D").unwrap();
-    assert_eq!(c.arm_wipe(d.clone(), "nope".into()).unwrap(), ArmWipeResult::NotFound);
-    assert_eq!(c.arm_wipe(d.clone(), "D".into()).unwrap(), ArmWipeResult::SameVault);
-    c.arm_wipe(d.clone(), "R".into()).unwrap();
+    assert_eq!(c.arm_wipe(d.clone(), "nope".into(), None).unwrap(), ArmWipeResult::NotFound);
+    assert_eq!(c.arm_wipe(d.clone(), "D".into(), None).unwrap(), ArmWipeResult::SameVault);
+    c.arm_wipe(d.clone(), "R".into(), None).unwrap();
     c.disarm_wipe(d.clone()).unwrap();
     d.lock().unwrap();
     unlock(&c, "D").unwrap().lock().unwrap();
@@ -160,9 +160,9 @@ fn change_password_retires_the_old_one() {
     let c = f.open();
     two_vaults(&c);
     let s = unlock(&c, "R").unwrap();
-    assert_eq!(c.change_password(s.clone(), "D".into(), "R2".into()).unwrap(), ChangePasswordResult::WrongPassword);
-    assert_eq!(c.change_password(s.clone(), "R".into(), "D".into()).unwrap(), ChangePasswordResult::PasswordTaken);
-    assert_eq!(c.change_password(s.clone(), "R".into(), "R2".into()).unwrap(), ChangePasswordResult::Changed);
+    assert_eq!(c.change_password(s.clone(), "D".into(), None, "R2".into(), None).unwrap(), ChangePasswordResult::WrongPassword);
+    assert_eq!(c.change_password(s.clone(), "R".into(), None, "D".into(), None).unwrap(), ChangePasswordResult::PasswordTaken);
+    assert_eq!(c.change_password(s.clone(), "R".into(), None, "R2".into(), None).unwrap(), ChangePasswordResult::Changed);
     s.save(None, EntryKind::Note, None, "after change".into(), "".into()).unwrap();
     s.lock().unwrap();
     assert!(unlock(&c, "R").is_none());
@@ -189,7 +189,7 @@ fn reclaim_space_shrinks_file_and_keeps_everything_working() {
     // Indices were remapped: further edits, password change and delete still hit the right blocks.
     let id = r.entries().unwrap()[0].entry_id.clone();
     r.save(Some(id), EntryKind::Note, None, "secret".into(), "after reclaim".into()).unwrap();
-    assert_eq!(c.change_password(r.clone(), "R".into(), "R3".into()).unwrap(), ChangePasswordResult::Changed);
+    assert_eq!(c.change_password(r.clone(), "R".into(), None, "R3".into(), None).unwrap(), ChangePasswordResult::Changed);
     r.lock().unwrap();
     assert_eq!(unlock(&c, "R3").unwrap().entries().unwrap()[0].preview, "after reclaim");
     assert_eq!(titles(&unlock(&c, "D").unwrap()), ["groceries"]);
@@ -233,7 +233,7 @@ fn settings_revisions_are_erased_even_in_manual_mode() {
     d.set_purge_mode(PurgeMode::Manual).unwrap();
     d.lock().unwrap();
     let d = unlock(&c, "D").unwrap();
-    c.arm_wipe(d.clone(), "R".into()).unwrap();
+    c.arm_wipe(d.clone(), "R".into(), None).unwrap();
     d.lock().unwrap();
     // The rule fires; the revision holding R's locators must not linger as a pending block.
     let d = unlock(&c, "D").unwrap();
@@ -459,9 +459,9 @@ fn attachments_round_trip_and_survive_reopen() {
     let s = create(&c, "pw");
     let id = s.save(None, EntryKind::Note, None, "photo".into(), "".into()).unwrap();
     let data: Vec<u8> = (0..10_000u32).map(|i| (i * 7 % 251) as u8).collect(); // 3 parts
-    let a = s.add_attachment(id.clone(), data.clone(), "image/jpeg".into(), Some(vec![1, 2, 3]), 0, 640, 480).unwrap();
-    let voice = s.add_attachment(id.clone(), vec![9; 100], "audio/aac".into(), None, 4_200, 0, 0).unwrap();
-    assert!(s.add_attachment(id.clone(), vec![], "x".into(), None, 0, 0, 0).is_err());
+    let a = s.add_attachment(id.clone(), data.clone(), "image/jpeg".into(), Some(vec![1, 2, 3]), 0, 640, 480, String::new()).unwrap();
+    let voice = s.add_attachment(id.clone(), vec![9; 100], "audio/aac".into(), None, 4_200, 0, 0, String::new()).unwrap();
+    assert!(s.add_attachment(id.clone(), vec![], "x".into(), None, 0, 0, 0, String::new()).is_err());
     s.lock().unwrap();
 
     let s = unlock(&c, "pw").unwrap();
@@ -480,7 +480,7 @@ fn attachments_reorder() {
     let s = create(&f.open(), "pw");
     let id = s.save(None, EntryKind::Note, None, "n".into(), "".into()).unwrap();
     let ids: Vec<String> = (0..3)
-        .map(|i| s.add_attachment(id.clone(), vec![i; 10], "audio/aac".into(), None, 1, 0, 0).unwrap().attachment_id)
+        .map(|i| s.add_attachment(id.clone(), vec![i; 10], "audio/aac".into(), None, 1, 0, 0, String::new()).unwrap().attachment_id)
         .collect();
     s.reorder_attachments(id.clone(), vec![ids[2].clone(), ids[0].clone()]).unwrap();
     let order: Vec<String> = s.entry(id).unwrap().unwrap().attachments.into_iter().map(|a| a.attachment_id).collect();
@@ -494,7 +494,7 @@ fn removed_or_deleted_attachments_are_erased() {
     let c = f.open();
     let s = create(&c, "pw");
     let id = s.save(None, EntryKind::Note, None, "n".into(), "".into()).unwrap();
-    let a = s.add_attachment(id.clone(), vec![5; 9_000], "image/jpeg".into(), Some(vec![6; 50]), 0, 1, 1).unwrap();
+    let a = s.add_attachment(id.clone(), vec![5; 9_000], "image/jpeg".into(), Some(vec![6; 50]), 0, 1, 1, String::new()).unwrap();
     s.lock().unwrap();
 
     // Manual mode: removing an attachment from an earlier session waits for "erase now".
@@ -509,7 +509,7 @@ fn removed_or_deleted_attachments_are_erased() {
 
     // Immediate mode: deleting the entry erases its attachment at once.
     s.set_purge_mode(PurgeMode::Immediate).unwrap();
-    let b = s.add_attachment(id.clone(), vec![7; 100], "audio/aac".into(), None, 1_000, 0, 0).unwrap();
+    let b = s.add_attachment(id.clone(), vec![7; 100], "audio/aac".into(), None, 1_000, 0, 0, String::new()).unwrap();
     s.delete_many(vec![id.clone()]).unwrap();
     assert_eq!(s.pending_purge_blocks().unwrap(), 0);
     s.lock().unwrap();
@@ -559,6 +559,33 @@ fn search_folds_case_accents_and_yo() {
 }
 
 #[test]
+fn search_shows_the_text_around_a_match_the_card_does_not_show() {
+    let f = Fixture::new();
+    let s = create(&f.open(), "pw");
+    let filler = "строка\n".repeat(6);
+    let long = "слово ".repeat(20);
+    let body = format!("{filler}- [ ] купить {long}Кафе на [углу](https://x.example/угол) и ещё {long}\nконец");
+    s.save(None, EntryKind::Note, None, "Список".into(), body).unwrap();
+    s.save(None, EntryKind::Note, None, "Кафе".into(), "".into()).unwrap();
+    let hit = |q: &str| s.search(q.into()).unwrap().into_iter().find(|e| e.title == "Список").and_then(|e| e.snippet);
+    let snip = hit("кафе").expect("the word is past the preview");
+    assert!(snip.text.starts_with('…') && snip.text.ends_with('…'), "{}", snip.text);
+    assert!(snip.text.contains("Кафе на углу и"), "shown as the preview shows text: {}", snip.text);
+    assert!(!snip.text.contains("купить"), "cut to the window: {}", snip.text);
+    let marked: Vec<String> = snip.marks.chunks(2).map(|m| String::from_utf16(&snip.text.encode_utf16().collect::<Vec<_>>()[m[0] as usize..m[1] as usize]).unwrap()).collect();
+    assert_eq!(marked, ["Кафе"]);
+    // A word that is only in a link target: the line as written.
+    assert!(hit("угол").unwrap().text.contains("](https://x.example/угол)"));
+    // Shown by the title or the preview already: no snippet; a tag-only search neither.
+    assert!(hit("список").is_none());
+    assert!(hit("строка").is_none());
+    assert!(hit("").is_none());
+    // A match on the first line of a short body is in the preview.
+    let other = s.search("кафе".into()).unwrap().into_iter().find(|e| e.title == "Кафе").unwrap();
+    assert!(other.snippet.is_none());
+}
+
+#[test]
 fn torn_tail_is_repaired() {
     let f = Fixture::new();
     create(&f.open(), "pw").lock().unwrap();
@@ -600,6 +627,9 @@ fn previews_drop_block_markers_and_keep_inline_styles() {
     assert_eq!(preview("- one\n  * two\n- [ ] open\n- [x] done"), "• one\n  • two\n☐ open\n☑ done");
     assert_eq!(preview("1. first\n*italic* line\n2 * 3 * 4"), "1. first\n*italic* line\n2 * 3 * 4");
     assert_eq!(preview("| a | **b** |\n|---|:-:|\n| 1 |  |\nx | y"), "a · **b**\n1 · \nx | y");
+    // A toggle shows its summary; the HTML around it goes.
+    assert_eq!(preview("<details>\n<summary>Spoiler &amp; more</summary>\n\ninside\n</details>"), "▸ Spoiler & more\ninside");
+    assert_eq!(preview("<details open><summary>One line</summary>\n</details>"), "▸ One line");
 }
 
 #[test]
@@ -664,7 +694,7 @@ fn exported_vault_opens_alone_with_fresh_keys_and_imports_elsewhere() {
     let folder = s.create_folder("Work".into(), None).unwrap();
     let note = s.save(None, EntryKind::Note, Some(folder.clone()), "plan".into(), "".into()).unwrap();
     let photo: Vec<u8> = (0..9_000u32).map(|i| (i % 253) as u8).collect();
-    let a = s.add_attachment(note.clone(), photo.clone(), "image/jpeg".into(), Some(vec![7; 50]), 0, 4, 3).unwrap();
+    let a = s.add_attachment(note.clone(), photo.clone(), "image/jpeg".into(), Some(vec![7; 50]), 0, 4, 3, String::new()).unwrap();
     let body = format!("intro\n![left s](att:{})\nmore", a.attachment_id);
     s.save(Some(note.clone()), EntryKind::Note, None, "plan".into(), body).unwrap();
     s.set_tags(note.clone(), vec!["Ideas".into()]).unwrap();
@@ -705,11 +735,11 @@ fn exported_vault_opens_alone_with_fresh_keys_and_imports_elsewhere() {
     let other = g.open();
     let copy = path_of(&g, "incoming.bin");
     fs::copy(&exported, &copy).unwrap();
-    assert_eq!(other.import_vault(copy.clone(), "nope".into(), None).unwrap(), ImportResult::NotFound);
-    assert_eq!(other.import_vault(copy.clone(), "exp".into(), None).unwrap(), ImportResult::Created { entries: 4 });
+    assert_eq!(other.import_vault(copy.clone(), "nope".into(), None, None).unwrap(), ImportResult::NotFound);
+    assert_eq!(other.import_vault(copy.clone(), "exp".into(), None, None).unwrap(), ImportResult::Created { entries: 4 });
     let s = unlock(&other, "exp").unwrap();
     check(&s);
-    assert_eq!(other.import_vault(copy, "exp".into(), Some(s.clone())).unwrap(), ImportResult::Merged { entries: 0 });
+    assert_eq!(other.import_vault(copy, "exp".into(), None, Some(s.clone())).unwrap(), ImportResult::Merged { entries: 0 });
     check(&s);
 }
 
@@ -735,12 +765,12 @@ fn import_merges_newer_entries_into_the_open_vault() {
     drop(x);
 
     let before = c.block_count().unwrap();
-    assert_eq!(c.import_vault(exported.clone(), "pw".into(), Some(s.clone())).unwrap(), ImportResult::Merged { entries: 2 });
+    assert_eq!(c.import_vault(exported.clone(), "pw".into(), None, Some(s.clone())).unwrap(), ImportResult::Merged { entries: 2 });
     let mut t = titles(&s);
     t.sort();
     assert_eq!(t, ["one, edited here", "three", "two, edited there"], "newer wins, later delete holds");
     assert!(c.block_count().unwrap() > before);
-    assert_eq!(c.import_vault(exported, "pw".into(), Some(s.clone())).unwrap(), ImportResult::Merged { entries: 0 });
+    assert_eq!(c.import_vault(exported, "pw".into(), None, Some(s.clone())).unwrap(), ImportResult::Merged { entries: 0 });
     s.lock().unwrap();
     let mut t = titles(&unlock(&c, "pw").unwrap());
     t.sort();
@@ -763,16 +793,16 @@ fn backup_restores_every_vault_and_rejects_other_files() {
     let here: String = f.path.to_string_lossy().into();
     let junk = path_of(&f, "junk.bin");
     fs::write(&junk, [0u8; 100]).unwrap();
-    assert!(restore_container(here.clone(), junk, "R".into()).is_err());
+    assert!(restore_container(here.clone(), junk, "R".into(), None).is_err());
     // The right shape is not enough: random bytes, or a password that opens nothing, change nothing.
     let noise = path_of(&f, "noise.bin");
     fs::write(&noise, crate::crypto::random_bytes(8 * BLOCK_SIZE)).unwrap();
     let before = fs::read(&f.path).unwrap();
-    assert!(!restore_container(here.clone(), noise, "R".into()).unwrap());
-    assert!(!restore_container(here.clone(), backup.clone(), "nope".into()).unwrap());
+    assert!(!restore_container(here.clone(), noise, "R".into(), None).unwrap());
+    assert!(!restore_container(here.clone(), backup.clone(), "nope".into(), None).unwrap());
     assert_eq!(fs::read(&f.path).unwrap(), before);
     // Any vault's password will do.
-    assert!(restore_container(here, backup, "D".into()).unwrap());
+    assert!(restore_container(here, backup, "D".into(), None).unwrap());
     let c = f.open();
     assert_eq!(titles(&unlock(&c, "R").unwrap()), ["secret"]);
     assert_eq!(titles(&unlock(&c, "D").unwrap()), ["groceries"]);
@@ -786,12 +816,12 @@ fn revoked_password_stays_revoked_when_its_block_comes_back() {
     // The old KEYWRAP's bytes, as an old copy of the file or a merge would bring them back.
     let old: Vec<Vec<u8>> = {
         let salt = Heap::new(&f.path).read_salt().unwrap();
-        let pk = PasswordKeys::derive("R", &salt).unwrap();
+        let pk = PasswordKeys::of("R", &salt).unwrap();
         blocks_of(&f.path).into_iter().filter(|b| locator::matches(&pk.loc, &b[..NONCE_LEN])).collect()
     };
     assert_eq!(old.len(), 1);
     let s = unlock(&c, "R").unwrap();
-    assert_eq!(c.change_password(s.clone(), "R".into(), "R2".into()).unwrap(), ChangePasswordResult::Changed);
+    assert_eq!(c.change_password(s.clone(), "R".into(), None, "R2".into(), None).unwrap(), ChangePasswordResult::Changed);
     s.lock().unwrap();
     drop(c);
 
@@ -804,7 +834,7 @@ fn revoked_password_stays_revoked_when_its_block_comes_back() {
     assert_eq!(titles(&unlock(&c, "R2").unwrap()), ["secret"]);
     // Changing back to the old password works: the new KEYWRAP is not the revoked one.
     let s = unlock(&c, "R2").unwrap();
-    assert_eq!(c.change_password(s.clone(), "R2".into(), "R".into()).unwrap(), ChangePasswordResult::Changed);
+    assert_eq!(c.change_password(s.clone(), "R2".into(), None, "R".into(), None).unwrap(), ChangePasswordResult::Changed);
     s.lock().unwrap();
     assert_eq!(titles(&unlock(&c, "R").unwrap()), ["secret"]);
 }
@@ -815,12 +845,12 @@ fn imported_attachments_get_seeds_from_their_content() {
     let c = f.open();
     let s = create(&c, "pw");
     let a = s.save(None, EntryKind::Note, None, "a".into(), "".into()).unwrap();
-    s.add_attachment(a.clone(), vec![1; 5000], "image/jpeg".into(), None, 0, 1, 1).unwrap();
+    s.add_attachment(a.clone(), vec![1; 5000], "image/jpeg".into(), None, 0, 1, 1, String::new()).unwrap();
     let b = s.save(None, EntryKind::Note, None, "b".into(), "".into()).unwrap();
-    s.add_attachment(b.clone(), vec![2; 9000], "image/jpeg".into(), None, 0, 1, 1).unwrap();
+    s.add_attachment(b.clone(), vec![2; 9000], "image/jpeg".into(), None, 0, 1, 1, String::new()).unwrap();
     // The same content twice is stored once.
     let d = s.save(None, EntryKind::Note, None, "d".into(), "".into()).unwrap();
-    s.add_attachment(d.clone(), vec![1; 5000], "image/jpeg".into(), None, 0, 1, 1).unwrap();
+    s.add_attachment(d.clone(), vec![1; 5000], "image/jpeg".into(), None, 0, 1, 1, String::new()).unwrap();
     let exported = path_of(&f, "export.bin");
     c.export_vault(s.clone(), exported.clone(), "x".into()).unwrap();
     s.lock().unwrap();
@@ -1045,7 +1075,7 @@ fn an_attachment_imported_again_after_its_erasure_is_stored_anew() {
     let c = f.open();
     let src = create(&c, "pw");
     let one = src.save(None, EntryKind::Note, None, "one".into(), "".into()).unwrap();
-    src.add_attachment(one, vec![3; 7000], "image/jpeg".into(), None, 0, 1, 1).unwrap();
+    src.add_attachment(one, vec![3; 7000], "image/jpeg".into(), None, 0, 1, 1, String::new()).unwrap();
     let g = Fixture::new();
     let other = g.open();
     let export_and_import = |name: &str| {
@@ -1053,7 +1083,7 @@ fn an_attachment_imported_again_after_its_erasure_is_stored_anew() {
         c.export_vault(src.clone(), p.clone(), "x".into()).unwrap();
         let q = path_of(&g, name);
         fs::copy(&p, &q).unwrap();
-        other.import_vault(q, "x".into(), None).unwrap();
+        other.import_vault(q, "x".into(), None, None).unwrap();
     };
     export_and_import("first.bin");
     let s = unlock(&other, "x").unwrap();
@@ -1064,7 +1094,7 @@ fn an_attachment_imported_again_after_its_erasure_is_stored_anew() {
 
     // The same picture arrives again, in another entry.
     let two = src.save(None, EntryKind::Note, None, "two".into(), "".into()).unwrap();
-    src.add_attachment(two, vec![3; 7000], "image/jpeg".into(), None, 0, 1, 1).unwrap();
+    src.add_attachment(two, vec![3; 7000], "image/jpeg".into(), None, 0, 1, 1, String::new()).unwrap();
     export_and_import("second.bin");
     let s = unlock(&other, "x").unwrap();
     let list = s.entries().unwrap();
@@ -1072,6 +1102,58 @@ fn an_attachment_imported_again_after_its_erasure_is_stored_anew() {
     let again = s.entry(list[0].entry_id.clone()).unwrap().unwrap().attachments[0].attachment_id.clone();
     assert_ne!(again, first, "a fresh seed, not the erased one");
     assert_eq!(s.attachment_data(again).unwrap(), vec![3; 7000]);
+}
+
+/// Writes the records of a sync patch into `target`, as the app does into the sync document.
+fn apply_patch(patch: &str, target: &str) {
+    use std::io::{Seek, SeekFrom, Write};
+    let bytes = fs::read(patch).unwrap();
+    let mut f = fs::OpenOptions::new().write(true).open(target).unwrap();
+    for rec in bytes.chunks(8 + BLOCK_SIZE) {
+        assert_eq!(rec.len(), 8 + BLOCK_SIZE);
+        f.seek(SeekFrom::Start(u64::from_le_bytes(rec[..8].try_into().unwrap()))).unwrap();
+        f.write_all(&rec[8..]).unwrap();
+    }
+}
+
+#[test]
+fn a_sync_writes_only_what_the_copy_lacks() {
+    use crate::container::SyncPatch;
+    let f = Fixture::new();
+    let c = f.open();
+    let s = create(&c, "pw");
+    let id = s.save(None, EntryKind::Note, None, "n".into(), "v1".into()).unwrap();
+    s.lock().unwrap();
+    let (pb, b) = device(&f, "b.bin");
+    let sb = unlock(&b, "pw").unwrap();
+    sb.save(None, EntryKind::Note, None, "from b".into(), "".into()).unwrap();
+    sb.lock().unwrap();
+    drop(b);
+    // Here the note is edited: its old revision is erased in place, the copy still has it.
+    let s = unlock(&c, "pw").unwrap();
+    s.save(Some(id), EntryKind::Note, None, "n".into(), "v2".into()).unwrap();
+    s.lock().unwrap();
+    let patch = path_of(&f, "patch.bin");
+
+    assert_eq!(c.sync_patch(pb.clone(), patch.clone()).unwrap(), None, "the copy has blocks that are not here");
+    c.merge_from(pb.clone(), u32::MAX).unwrap().blocks();
+    let before = fs::metadata(&pb).unwrap().len();
+    let p = c.sync_patch(pb.clone(), patch.clone()).unwrap().expect("a patch");
+    assert!(p.overwrites > 0 && p.appends > 0, "{p:?}");
+    assert!(((p.overwrites + p.appends) as u64) < c.block_count().unwrap() as u64);
+    apply_patch(&patch, &pb);
+    assert_eq!(fs::metadata(&pb).unwrap().len(), before + p.appends as u64 * BLOCK_SIZE as u64);
+
+    // The copy now has the same blocks: nothing to merge either way, the same notes.
+    assert_eq!(c.sync_patch(pb.clone(), patch.clone()).unwrap(), Some(SyncPatch { overwrites: 0, appends: 0 }));
+    assert_eq!(c.merge_from(pb.clone(), u32::MAX).unwrap().blocks(), 0);
+    let b = Container::open_or_create(pb.clone()).unwrap();
+    assert_eq!(snapshot(&b, "pw"), snapshot(&c, "pw"));
+    assert!(snapshot(&b, "pw").iter().any(|e| e.2 == "v2"));
+
+    // A torn copy is written whole.
+    fs::OpenOptions::new().write(true).open(&pb).unwrap().set_len(before + 100).unwrap();
+    assert_eq!(c.sync_patch(pb, patch).unwrap(), None);
 }
 
 #[test]
@@ -1099,6 +1181,59 @@ fn an_edit_resolves_a_conflict_for_good() {
     assert_eq!((state[0].2.as_str(), state[0].3.as_deref()), ("here and there", None));
 }
 
+/// Base: photo P, tag "a". Phone b adds photo Q and tag "b" and drops "a"; this phone removes
+/// P, adds "c" and edits the text. After merging, then an edit here, both sides' changes stay.
+fn concurrent_attachments_and_tags(mode: crate::session::PurgeMode) -> (Vec<Vec<u8>>, Vec<String>) {
+    let f = Fixture::new();
+    let c = f.open();
+    let s = create(&c, "pw");
+    s.set_purge_mode(mode).unwrap();
+    let id = s.save(None, EntryKind::Note, None, "n".into(), "base".into()).unwrap();
+    let p = s.add_attachment(id.clone(), vec![1; 5000], "image/jpeg".into(), None, 0, 1, 1, String::new()).unwrap();
+    s.set_tags(id.clone(), vec!["a".into()]).unwrap();
+    s.lock().unwrap();
+    let (pb, b) = device(&f, "b.bin");
+    let sb = unlock(&b, "pw").unwrap();
+    sb.add_attachment(id.clone(), vec![2; 5000], "image/jpeg".into(), None, 0, 1, 1, String::new()).unwrap();
+    sb.set_tags(id.clone(), vec!["b".into()]).unwrap();
+    sb.lock().unwrap();
+    let s = unlock(&c, "pw").unwrap();
+    s.remove_attachment(id.clone(), p.attachment_id).unwrap();
+    s.set_tags(id.clone(), vec!["a".into(), "c".into()]).unwrap();
+    s.save(Some(id.clone()), EntryKind::Note, None, "n".into(), "here".into()).unwrap();
+    s.lock().unwrap();
+
+    c.merge_from(pb.clone(), u32::MAX).unwrap().blocks();
+    let s = unlock(&c, "pw").unwrap();
+    let shown = s.entry(id.clone()).unwrap().unwrap();
+    // Shown merged right away, before any edit.
+    assert!(shown.tags.contains(&"b".to_string()) && shown.tags.contains(&"c".to_string()), "{:?}", shown.tags);
+    // The edit that settles the text conflict keeps the merged attachments and tags.
+    s.save(Some(id.clone()), EntryKind::Note, None, "n".into(), "here and there".into()).unwrap();
+    s.lock().unwrap();
+    c.merge_from(pb, u32::MAX).unwrap().blocks();
+    let s = unlock(&c, "pw").unwrap();
+    let e = s.entry(id.clone()).unwrap().unwrap();
+    assert_eq!(e.conflict_body, None);
+    let data = e.attachments.iter().map(|a| s.attachment_data(a.attachment_id.clone()).unwrap()).collect();
+    let mut tags = e.tags;
+    tags.sort();
+    (data, tags)
+}
+
+#[test]
+fn attachments_and_tags_from_both_phones_survive_a_merge() {
+    // The common ancestor is still in the log: what each side removed stays removed.
+    let (data, tags) = concurrent_attachments_and_tags(crate::session::PurgeMode::Manual);
+    assert_eq!(data, [vec![2; 5000]]);
+    assert_eq!(tags, ["b", "c"]);
+    // Erased on the spot: the union, nothing added on either phone is lost.
+    let (mut data, tags) = concurrent_attachments_and_tags(crate::session::PurgeMode::Immediate);
+    data.sort();
+    assert!(data.contains(&vec![2; 5000]), "the photo added on the other phone");
+    assert_eq!(tags, ["a", "b", "c"]);
+}
+
 #[test]
 fn a_merge_does_not_give_an_old_password_back() {
     let f = Fixture::new();
@@ -1107,7 +1242,7 @@ fn a_merge_does_not_give_an_old_password_back() {
     let old_copy = path_of(&f, "old.bin");
     c.backup_to(old_copy.clone()).unwrap();
     let s = unlock(&c, "R").unwrap();
-    c.change_password(s.clone(), "R".into(), "R2".into()).unwrap();
+    c.change_password(s.clone(), "R".into(), None, "R2".into(), None).unwrap();
     s.lock().unwrap();
     // The old KEYWRAP was shredded keeping its nonce's random part: the old copy adds nothing.
     assert_eq!(c.merge_from(old_copy, u32::MAX).unwrap().blocks(), 0);
@@ -1145,7 +1280,7 @@ fn two_vaults_under_one_password_after_a_merge_become_one() {
     assert_eq!(sorted(&b), both, "both devices keep the same vault");
     // Done once: the password now opens a single vault, and nothing is copied twice.
     let salt = Heap::new(&pa).read_salt().unwrap();
-    let pk = PasswordKeys::derive("same", &salt).unwrap();
+    let pk = PasswordKeys::of("same", &salt).unwrap();
     assert_eq!(blocks_of(Path::new(&pa)).iter().filter(|b| locator::matches(&pk.loc, &b[..NONCE_LEN])).count(), 1);
     a.merge_from(b0, u32::MAX).unwrap().blocks(); // the other KEYWRAP comes back once more
     assert_eq!(sorted(&a), both);
@@ -1185,7 +1320,7 @@ fn a_photo_removed_here_and_kept_by_an_edit_elsewhere_comes_back() {
     let c = f.open();
     let s = create(&c, "pw");
     let id = s.save(None, EntryKind::Note, None, "n".into(), "text".into()).unwrap();
-    let photo = s.add_attachment(id.clone(), vec![9; 9000], "image/jpeg".into(), None, 0, 1, 1).unwrap().attachment_id;
+    let photo = s.add_attachment(id.clone(), vec![9; 9000], "image/jpeg".into(), None, 0, 1, 1, String::new()).unwrap().attachment_id;
     s.lock().unwrap();
     let (pb, b) = device(&f, "b.bin");
     // Here the photo goes (its blocks are erased at once); there the text is edited later.
@@ -1213,7 +1348,7 @@ fn an_entry_deleted_here_and_edited_elsewhere_keeps_its_photo() {
     let c = f.open();
     let s = create(&c, "pw");
     let id = s.save(None, EntryKind::Note, None, "n".into(), "text".into()).unwrap();
-    let photo = s.add_attachment(id.clone(), vec![4; 6000], "image/jpeg".into(), None, 0, 1, 1).unwrap().attachment_id;
+    let photo = s.add_attachment(id.clone(), vec![4; 6000], "image/jpeg".into(), None, 0, 1, 1, String::new()).unwrap().attachment_id;
     s.lock().unwrap();
     let (pb, b) = device(&f, "b.bin");
     let s = unlock(&c, "pw").unwrap();
@@ -1239,7 +1374,7 @@ fn a_half_erased_photo_is_healed_part_by_part() {
     let s = create(&c, "pw");
     let id = s.save(None, EntryKind::Note, None, "n".into(), "text".into()).unwrap();
     let data: Vec<u8> = (0..12_000u32).map(|i| (i % 251) as u8).collect();
-    let photo = s.add_attachment(id.clone(), data.clone(), "image/jpeg".into(), None, 0, 1, 1).unwrap().attachment_id;
+    let photo = s.add_attachment(id.clone(), data.clone(), "image/jpeg".into(), None, 0, 1, 1, String::new()).unwrap().attachment_id;
     s.lock().unwrap();
     let (pb, b) = device(&f, "b.bin");
     let blob_loc = locators_of(&c, &f.path, "pw").swap_remove(2);
@@ -1291,7 +1426,7 @@ fn a_wipe_rule_holds_against_the_sync_file_on_this_device() {
     let c = f.open();
     two_vaults(&c);
     let d = unlock(&c, "D").unwrap();
-    c.arm_wipe(d.clone(), "R".into()).unwrap();
+    c.arm_wipe(d.clone(), "R".into(), None).unwrap();
     d.lock().unwrap();
     let cloud = path_of(&f, "cloud.bin");
     c.backup_to(cloud.clone()).unwrap(); // the sync file still holds R
@@ -1301,7 +1436,7 @@ fn a_wipe_rule_holds_against_the_sync_file_on_this_device() {
     assert!(unlock(&c, "R").is_none());
     // Nothing of R is left for whoever later gets its password: no block matches its locator.
     let salt = Heap::new(&f.path).read_salt().unwrap();
-    let pk = PasswordKeys::derive("R", &salt).unwrap();
+    let pk = PasswordKeys::of("R", &salt).unwrap();
     assert!(blocks_of(&f.path).iter().all(|b| !locator::matches(&pk.loc, &b[..NONCE_LEN])));
     assert_eq!(titles(&unlock(&c, "D").unwrap()), ["groceries"]);
 }
@@ -1331,7 +1466,7 @@ fn merge_refuses_another_container() {
 /// Every locator a vault owns: its keywrap's password locator, meta, blob and PAD.
 fn locators_of(c: &Container, path: &Path, pw: &str) -> Vec<Key> {
     let salt = Heap::new(path).read_salt().unwrap();
-    let pk = PasswordKeys::derive(pw, &salt).unwrap();
+    let pk = PasswordKeys::of(pw, &salt).unwrap();
     let s = unlock(c, pw).unwrap();
     let mut out = vec![pk.loc.duplicate()];
     {
@@ -1465,4 +1600,74 @@ fn hidden_vault_is_indistinguishable_from_chaff() {
         let z = (ones as f64 - n / 2.0) / (n / 4.0).sqrt();
         assert!(z.abs() < 5.0, "{set_name} monobit z = {z:.2}");
     }
+}
+
+#[test]
+fn a_key_file_is_needed_alongside_the_password_and_can_be_added_and_removed() {
+    use crate::container::{backup_opens, keyfile_digest};
+    let f = Fixture::new();
+    let c = f.open();
+    let key = keyfile_digest(vec![7; 3000]).unwrap();
+    let other = keyfile_digest(vec![8; 3000]).unwrap();
+    let s = c.create_vault("pw".into(), Some(key.clone())).unwrap().expect("free");
+    s.save(None, EntryKind::Note, None, "with key".into(), "".into()).unwrap();
+    s.lock().unwrap();
+    assert!(unlock(&c, "pw").is_none());
+    assert!(c.unlock("pw".into(), Some(other.clone())).unwrap().is_none());
+    assert!(c.unlock("nope".into(), Some(key.clone())).unwrap().is_none());
+    assert_eq!(titles(&c.unlock("pw".into(), Some(key.clone())).unwrap().unwrap()), ["with key"]);
+    assert!(c.unlock("pw".into(), Some(vec![1; 31])).is_err());
+
+    // The same password without the file is another vault.
+    create(&c, "pw").lock().unwrap();
+    assert!(titles(&unlock(&c, "pw").unwrap()).is_empty());
+
+    // Remove the key file: the password alone is taken now, so pick another one.
+    let s = c.unlock("pw".into(), Some(key.clone())).unwrap().unwrap();
+    assert_eq!(c.change_password(s.clone(), "pw".into(), None, "pw2".into(), None).unwrap(), ChangePasswordResult::WrongPassword);
+    assert_eq!(c.change_password(s.clone(), "pw".into(), Some(key.clone()), "pw".into(), None).unwrap(), ChangePasswordResult::PasswordTaken);
+    assert_eq!(c.change_password(s.clone(), "pw".into(), Some(key.clone()), "pw2".into(), None).unwrap(), ChangePasswordResult::Changed);
+    s.lock().unwrap();
+    assert!(c.unlock("pw".into(), Some(key.clone())).unwrap().is_none());
+    assert_eq!(titles(&unlock(&c, "pw2").unwrap()), ["with key"]);
+
+    // And add another one back.
+    let s = unlock(&c, "pw2").unwrap();
+    assert_eq!(c.change_password(s.clone(), "pw2".into(), None, "pw2".into(), Some(other.clone())).unwrap(), ChangePasswordResult::Changed);
+    s.lock().unwrap();
+    assert!(unlock(&c, "pw2").is_none());
+    assert_eq!(titles(&c.unlock("pw2".into(), Some(other.clone())).unwrap().unwrap()), ["with key"]);
+
+    // A backup is checked with the key file too.
+    let backup = f.path.with_extension("bak");
+    c.backup_to(backup.to_string_lossy().into()).unwrap();
+    let b: String = backup.to_string_lossy().into();
+    assert!(!backup_opens(b.clone(), "pw2".into(), None).unwrap());
+    assert!(backup_opens(b, "pw2".into(), Some(other)).unwrap());
+}
+
+#[test]
+fn a_key_file_counts_by_its_first_mib_and_cannot_be_empty() {
+    use crate::container::keyfile_digest;
+    let mut big = vec![3u8; KEYFILE_HEAD];
+    let head = keyfile_digest(big.clone()).unwrap();
+    big.extend_from_slice(&[9; 100]);
+    assert_eq!(keyfile_digest(big).unwrap(), head);
+    assert_ne!(keyfile_digest(vec![3u8; KEYFILE_HEAD - 1]).unwrap(), head);
+    assert!(keyfile_digest(vec![]).is_err());
+}
+
+#[test]
+fn an_attached_file_keeps_its_name_without_a_path() {
+    let f = Fixture::new();
+    let c = f.open();
+    let s = create(&c, "pw");
+    let id = s.save(None, EntryKind::Note, None, "docs".into(), "".into()).unwrap();
+    let a = s.add_attachment(id.clone(), vec![1; 5000], "application/pdf".into(), None, 0, 0, 0, "../x/\u{7}report.pdf".into()).unwrap();
+    assert_eq!(a.name, "report.pdf");
+    s.lock().unwrap();
+    let s = unlock(&c, "pw").unwrap();
+    let e = s.entry(id).unwrap().unwrap();
+    assert_eq!(e.attachments[0].name, "report.pdf");
+    assert_eq!(e.attachments[0].mime, "application/pdf");
 }

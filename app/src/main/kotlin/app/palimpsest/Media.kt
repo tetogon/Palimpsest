@@ -101,6 +101,12 @@ object ImagePrep {
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
     }
 
+    /** A small JPEG of [b], as the strip shows it. */
+    fun thumbnail(b: Bitmap): ByteArray {
+        val t = fit(b, THUMB_SIDE)
+        return encode(t, 75).also { if (t !== b) t.recycle() }
+    }
+
     private fun exifRotation(bytes: ByteArray): Int = runCatching {
         when (ExifInterface(ByteArrayInputStream(bytes)).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
             ExifInterface.ORIENTATION_ROTATE_90 -> 90

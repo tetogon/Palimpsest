@@ -3,9 +3,10 @@
 //!
 //! `<name>.nonces` caches every block's nonce (24 bytes each), so unlock reads 24·N bytes
 //! instead of the whole heap. It is derivable from the heap, reveals nothing new and is
-//! rebuilt whenever its length disagrees. The heap is always written first: a crash in
-//! between leaves the cache short (rebuilt) or stale for an overwritten block, which only
-//! costs one failed AEAD attempt.
+//! rebuilt whenever its length disagrees or its first or last entries differ from the heap's.
+//! The heap is always written first: a crash in between leaves the cache short or with a
+//! zeroed tail (both rebuilt), or stale for an overwritten block, which only costs one failed
+//! AEAD attempt.
 
 use crate::format::*;
 use std::collections::BTreeSet;
@@ -13,6 +14,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// How many of the last blocks [Heap::read_nonces] checks against the cache on unlock: more
+/// than one commit writes, at a cost of one small read each.
+const TAIL_CHECK: u32 = 64;
 
 pub struct Heap {
     path: PathBuf,
@@ -72,11 +77,34 @@ impl Heap {
 
     pub fn read_nonces(&self) -> io::Result<Vec<Nonce>> {
         let n = self.block_count()?;
-        if !self.cache_valid(n) {
-            self.rebuild_cache(n)?;
+        if self.cache_valid(n) {
+            let bytes = fs::read(&self.cache)?;
+            if bytes.len() == n as usize * NONCE_LEN && self.tail_matches(&bytes, n)? {
+                return Ok(bytes.chunks_exact(NONCE_LEN).map(|c| c.try_into().unwrap()).collect());
+            }
         }
+        self.rebuild_cache(n)?;
         let bytes = fs::read(&self.cache)?;
         Ok(bytes.chunks_exact(NONCE_LEN).map(|c| c.try_into().unwrap()).collect())
+    }
+
+    /// The cache's first entry and its last [TAIL_CHECK] entries equal the heap's. The cache
+    /// is appended without an fsync of its own: after a power cut it can have the right
+    /// length and a tail of zeros, and blocks it misnames are never decrypted. A heap
+    /// swapped under a cache of the same length is caught here too, mostly.
+    fn tail_matches(&self, cache: &[u8], n: u32) -> io::Result<bool> {
+        let mut f = File::open(&self.path)?;
+        let mut nonce = [0u8; NONCE_LEN];
+        let from = n.saturating_sub(TAIL_CHECK);
+        for i in (0..n.min(1)).chain(from.max(1)..n) {
+            f.seek(SeekFrom::Start(Self::offset(i)))?;
+            f.read_exact(&mut nonce)?;
+            let at = i as usize * NONCE_LEN;
+            if cache[at..at + NONCE_LEN] != nonce {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub fn read_block(&self, i: u32) -> io::Result<Vec<u8>> {
@@ -285,6 +313,29 @@ mod tests {
         let cached: Vec<Nonce> = raw.chunks_exact(NONCE_LEN).map(|c| c.try_into().unwrap()).collect();
         assert_eq!(cached, scanned(&h));
         assert!(!dir.path().join("data.bin.nonces.tmp").exists());
+    }
+
+    #[test]
+    fn a_cache_with_a_zeroed_or_foreign_tail_is_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        let cache = dir.path().join("data.bin.nonces");
+        let h = Heap::new(&path);
+        h.create(&random_bytes(BLOCK_SIZE)).unwrap();
+        h.append(&blocks(200)).unwrap();
+        h.read_nonces().unwrap();
+        // A power cut after the append: the right length, the last entries zeros.
+        let mut raw = fs::read(&cache).unwrap();
+        let len = raw.len();
+        raw[len - 3 * NONCE_LEN..].fill(0);
+        fs::write(&cache, &raw).unwrap();
+        assert_eq!(h.read_nonces().unwrap(), scanned(&h));
+        // The first entry wrong (a heap swapped under the cache).
+        let mut raw = fs::read(&cache).unwrap();
+        raw[0] ^= 1;
+        fs::write(&cache, &raw).unwrap();
+        assert_eq!(h.read_nonces().unwrap(), scanned(&h));
+        assert_eq!(fs::read(&cache).unwrap()[0], scanned(&h)[0][0], "rebuilt on disk too");
     }
 
     #[test]

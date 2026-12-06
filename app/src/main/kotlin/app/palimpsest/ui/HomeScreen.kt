@@ -146,7 +146,7 @@ internal fun rememberPicker(selection: Set<String>, onOpen: (String) -> Unit, on
     return Picker(selection, onOpen, onToggle) { haptic.performHapticFeedback(HapticFeedbackType.LongPress) }
 }
 
-private enum class HomeDialog { DELETE, COLOR, MOVE, NEW_FOLDER, SORT, TAG }
+private enum class HomeDialog { DELETE, COLOR, MOVE, NEW_FOLDER, SORT, TAG, SEARCH_FOLDER }
 
 @Composable
 fun HomeScreen(ui: UiState, vm: AppViewModel) {
@@ -255,7 +255,11 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
         // The three sections side by side: tap below or swipe across the list.
         val sectionIndex = SECTIONS.indexOfFirst { it.kind == ui.section }.coerceAtLeast(0)
         val pager = rememberPagerState(initialPage = sectionIndex) { SECTIONS.size }
-        LaunchedEffect(sectionIndex) { if (pager.currentPage != sectionIndex) pager.animateScrollToPage(sectionIndex) }
+        // While searching the pager is not shown; it comes back on the section last chosen.
+        val searching = ui.query.isNotBlank()
+        LaunchedEffect(sectionIndex, searching) {
+            if (!searching && pager.currentPage != sectionIndex) pager.animateScrollToPage(sectionIndex)
+        }
         LaunchedEffect(pager) {
             snapshotFlow { pager.settledPage }.collect { page ->
                 if (SECTIONS[page].kind != vm.ui.value.section) vm.setSection(SECTIONS[page].kind)
@@ -267,7 +271,13 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
             } else {
                 ActiveTagRow(ui.query, vm::toggleTagFilter)
             }
-            HorizontalPager(
+            if (searching) {
+                SearchScopeRow(ui, vm::setSearchKind, onFolder = { dialog = HomeDialog.SEARCH_FOLDER }, onAnyFolder = { vm.setSearchFolder(null) })
+                Box(Modifier.weight(1f)) {
+                    if (items.isEmpty()) EmptyState(Icons.Filled.Search, R.string.no_results, null)
+                    else SearchResults(items, ui.folders, ui.query, picker, vm::setDone)
+                }
+            } else HorizontalPager(
                 pager,
                 modifier = Modifier.weight(1f),
                 userScrollEnabled = ui.appSettings.swipeSections && !picker.active,
@@ -318,6 +328,10 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
         HomeDialog.NEW_FOLDER -> NameDialog(R.string.new_folder, "", onDone = { vm.createFolder(it); close() }, onDismiss = close)
         HomeDialog.SORT -> SortDialog(ui.appSettings.sort, onPick = { vm.setSort(it); close() }, onDismiss = close)
         HomeDialog.TAG -> TagDialog(ui.tags, onAdd = { vm.tagSelected(it); close() }, onDismiss = close)
+        HomeDialog.SEARCH_FOLDER -> FolderPickerDialog(
+            ui.folders, current = ui.searchFolder, onPick = { vm.setSearchFolder(it); close() }, onDismiss = close,
+            title = R.string.search_in_folder, none = R.string.search_any_folder,
+        )
         HomeDialog.DELETE, null -> Unit
     }
     editTag?.let { t ->
@@ -775,6 +789,129 @@ private fun NoteCard(e: EntrySummary, picker: Picker, loadThumb: suspend (String
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+        }
+    }
+}
+
+// ---- Search: one list over every section --------------------------------------------------
+
+/** Where the search looks: every section or one (with counts), and a folder with its subfolders. */
+@Composable
+private fun SearchScopeRow(ui: UiState, onKind: (EntryKind?) -> Unit, onFolder: () -> Unit, onAnyFolder: () -> Unit) {
+    val all = ui.searchResults(kind = null)
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Chip("${stringResource(R.string.search_everywhere)}  ${all.size}", ui.searchKind == null, onClick = { onKind(null) })
+        for (s in SECTIONS) {
+            val n = all.count { it.kind == s.kind }
+            if (n == 0 && ui.searchKind != s.kind) continue
+            Chip("${stringResource(s.label)}  $n", ui.searchKind == s.kind, icon = s.icon, onClick = { onKind(s.kind) })
+        }
+        if (ui.folders.isNotEmpty()) {
+            val folder = ui.folders.firstOrNull { it.folderId == ui.searchFolder }
+            Chip(
+                folder?.name ?: stringResource(R.string.search_any_folder), folder != null, icon = FolderIcon,
+                onClick = onFolder, onLongClick = if (folder != null) onAnyFolder else null,
+            )
+            if (folder != null) {
+                IconButton(onClick = onAnyFolder, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Filled.Close, stringResource(R.string.search_any_folder), Modifier.size(18.dp))
+                }
+            }
+        }
+    }
+}
+
+private fun kindIcon(kind: EntryKind) = SECTIONS.first { it.kind == kind }.icon
+
+@Composable
+private fun SearchResults(
+    items: List<EntrySummary>,
+    folders: List<Folder>,
+    query: String,
+    picker: Picker,
+    onSetDone: (String, Boolean) -> Unit,
+) {
+    val terms = remember(query) { Md.findTerms(query) }
+    LazyColumn(contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp)) {
+        items(items, key = { it.entryId }) { e -> SearchRow(e, folders, terms, picker, onSetDone) }
+    }
+}
+
+/** [text] with the [ranges] (UTF-16 [start, end) pairs) in full colour and bold, the rest faded. */
+private fun marked(text: String, ranges: List<IntRange>, strong: Color): androidx.compose.ui.text.AnnotatedString =
+    androidx.compose.ui.text.buildAnnotatedString {
+        append(text)
+        for (r in ranges) {
+            if (r.first < 0 || r.last >= text.length || r.isEmpty()) continue
+            addStyle(androidx.compose.ui.text.SpanStyle(color = strong, fontWeight = FontWeight.SemiBold), r.first, r.last + 1)
+        }
+    }
+
+@Composable
+private fun SearchRow(e: EntrySummary, folders: List<Folder>, terms: List<String>, picker: Picker, onSetDone: (String, Boolean) -> Unit) {
+    val picked = picker.isPicked(e.entryId)
+    val shape = RoundedCornerShape(16.dp)
+    val strong = MaterialTheme.colorScheme.onSurface
+    Surface(
+        shape = shape,
+        color = if (picked) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+        border = if (picked) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(shape).pickable(picker, e.entryId),
+    ) {
+        Row(Modifier.padding(start = 6.dp, end = 14.dp, top = 6.dp, bottom = 12.dp)) {
+            if (e.kind == EntryKind.TODO) {
+                Checkbox(checked = e.done, onCheckedChange = { if (!picker.active) onSetDone(e.entryId, it) else picker.tap(e.entryId) })
+            } else {
+                Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                    Icon(kindIcon(e.kind), null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            Column(Modifier.weight(1f).padding(top = 6.dp)) {
+                val title = e.title.ifBlank { previewPlain(e.preview.lineSequence().firstOrNull().orEmpty()) }
+                if (title.isNotBlank()) {
+                    Text(
+                        marked(title, Md.findRanges(title, terms), strong),
+                        style = MaterialTheme.typography.titleMedium,
+                        textDecoration = if (e.done) TextDecoration.LineThrough else null,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    Text(stringResource(R.string.untitled), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.outline)
+                }
+                val snippet = e.snippet
+                if (snippet != null) {
+                    val ranges = snippet.marks.chunked(2).filter { it.size == 2 }.map { it[0].toInt() until it[1].toInt() }
+                    Text(
+                        marked(snippet.text, ranges, strong),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    val rest = if (e.title.isBlank()) e.preview.lineSequence().drop(1).joinToString("\n") else e.preview
+                    if (rest.isNotBlank()) {
+                        PreviewText(rest, MaterialTheme.typography.bodyMedium, MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                val where = folders.path(e.folderId).joinToString(" / ") { it.name }
+                val date = if (e.kind == EntryKind.DIARY) {
+                    day(e.diaryDate, e.createdMs).format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.getDefault()))
+                } else shortWhen(e.updatedMs)
+                Text(
+                    listOf(date, where, e.tags.take(3).joinToString(" ") { "#$it" }).filter { it.isNotBlank() }.joinToString("  ·  "),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (picked) PickedBadge(Modifier.padding(top = 8.dp))
         }
     }
 }

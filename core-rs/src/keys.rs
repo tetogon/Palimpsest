@@ -11,12 +11,31 @@ pub struct PasswordKeys {
 }
 
 impl PasswordKeys {
-    pub fn derive(password: &str, salt: &[u8]) -> Result<PasswordKeys, argon2::Error> {
+    /// `keyfile` is the key file's digest ([keyfile_digest]): with one, P becomes
+    /// BLAKE2b(key = P, CTX_KF ‖ digest) before the subkeys are taken (spec §3.1). Still one
+    /// Argon2id run, and nothing in the file says whether a vault needs a key file.
+    pub fn derive(password: &str, keyfile: Option<&[u8; 32]>, salt: &[u8]) -> Result<PasswordKeys, argon2::Error> {
         let mut pw: String = password.nfc().collect();
         let p = crypto::argon2id(pw.as_bytes(), salt);
         pw.zeroize();
         let p = p?;
+        let p = match keyfile {
+            Some(d) => crypto::keyed_hash32_of(&p, &[CTX_KF, d]),
+            None => p,
+        };
         Ok(PasswordKeys { loc: crypto::kdf(&p, 1, CTX_PW), wrap: crypto::kdf(&p, 2, CTX_PW) })
+    }
+}
+
+/// The digest of a key file: BLAKE2b-256 of its first [KEYFILE_HEAD] bytes (spec §3.1).
+pub fn keyfile_digest(file_head: &[u8]) -> [u8; 32] {
+    crypto::hash32(&file_head[..file_head.len().min(KEYFILE_HEAD)])
+}
+
+impl PasswordKeys {
+    /// For tests and tools that need no key file.
+    pub fn of(password: &str, salt: &[u8]) -> Result<PasswordKeys, argon2::Error> {
+        PasswordKeys::derive(password, None, salt)
     }
 }
 

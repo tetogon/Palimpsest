@@ -1,5 +1,8 @@
 package app.palimpsest.ui
 
+import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.clickable
 import android.graphics.Bitmap
 import android.widget.EditText
 import androidx.compose.foundation.Image
@@ -138,7 +141,7 @@ class PhotoDrag {
         }
         return when (val b = best) {
             is DocText -> views[b.key]?.let { textTarget(b.key, it, bestRect, p.y) } ?: DropTarget.Text(b.key, 0, bestRect.top)
-            is DocPhoto, is DocTable -> {
+            is DocPhoto, is DocTable, is DocToggle -> {
                 val i = doc.indexOf(b)
                 if (p.y < bestRect.center.y) {
                     val prev = doc[i - 1] as DocText
@@ -328,6 +331,7 @@ fun DocumentEditor(
     onCell: (TableCell, String) -> Unit = { _, _ -> },
     onCellFocused: (TableCell) -> Unit = {},
     onNextCell: (TableCell) -> Unit = {},
+    toggles: ToggleState = ToggleState(),
 ) {
     Column(Modifier.fillMaxWidth()) {
         doc.forEachIndexed { i, b ->
@@ -373,6 +377,39 @@ fun DocumentEditor(
                             )
                         }
                     }
+                    is DocToggle -> {
+                        val open = toggles.isOpen(b.key)
+                        val sc = controller(b.key)
+                        val bc = controller(-b.key)
+                        Column(Modifier.fillMaxWidth().padding(vertical = 2.dp).onGloballyPositioned { drag.blocks[b.key] = it.boundsInRoot() }) {
+                            Row(verticalAlignment = Alignment.Top) {
+                                ToggleArrow(open) { toggles.onToggle(b.key) }
+                                MarkdownEditField(
+                                    b.summary, { toggles.onSummary(b.key, it) }, toggles.summaryHint, sc, hideMarkers,
+                                    Modifier.weight(1f),
+                                    onFocused = { onFocused(sc) },
+                                    // Backspace at its very start turns the toggle back into text.
+                                    onBackspaceAtStart = { toggles.onUnwrap(b.key) },
+                                    focusAt = focus?.takeIf { it.key == b.key }?.offset,
+                                    onFocusHandled = onFocusHandled,
+                                    find = find,
+                                    onDoubleBracket = { onDoubleBracket(sc) },
+                                )
+                            }
+                            if (open) {
+                                MarkdownEditField(
+                                    b.body, { toggles.onBody(b.key, it) }, toggles.bodyHint, bc, hideMarkers,
+                                    Modifier.fillMaxWidth().padding(start = 32.dp),
+                                    textSizeSp = 17f,
+                                    onFocused = { onFocused(bc) },
+                                    focusAt = focus?.takeIf { it.key == -b.key }?.offset,
+                                    onFocusHandled = onFocusHandled,
+                                    find = find,
+                                    onDoubleBracket = { onDoubleBracket(bc) },
+                                )
+                            }
+                        }
+                    }
                     is DocTable -> TableEditor(
                         b,
                         focus = cellFocus?.takeIf { it.key == b.key },
@@ -398,6 +435,7 @@ fun DocumentView(
     onToggleTask: (key: Long, line: Int) -> Unit,
     onLink: (String) -> Unit,
     find: List<String> = emptyList(),
+    toggles: ToggleState = ToggleState(),
 ) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         for (b in doc) {
@@ -413,10 +451,49 @@ fun DocumentView(
                         }
                     }
                     is DocTable -> MarkdownText(b.markdown().joinToString("\n"), {}, onLink, find = find)
+                    is DocToggle -> Column(Modifier.fillMaxWidth()) {
+                        val open = toggles.isOpen(b.key)
+                        Row(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { toggles.onToggle(b.key) },
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            ToggleArrow(open, null)
+                            if (b.summary.isBlank()) {
+                                Text(toggles.summaryHint, color = MaterialTheme.colorScheme.outline, style = ReadingStyle, modifier = Modifier.weight(1f))
+                            } else {
+                                MarkdownText(b.summary, {}, onLink, Modifier.weight(1f), find = find)
+                            }
+                        }
+                        if (open && b.body.isNotBlank()) {
+                            Spacer(Modifier.size(6.dp))
+                            MarkdownText(b.body, { onToggleTask(-b.key, it) }, onLink, Modifier.padding(start = 32.dp), find = find)
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+/** What the editor and the reader need to show and change toggles. */
+class ToggleState(
+    val isOpen: (Long) -> Boolean = { false },
+    val onToggle: (Long) -> Unit = {},
+    val onSummary: (Long, String) -> Unit = { _, _ -> },
+    val onBody: (Long, String) -> Unit = { _, _ -> },
+    val onUnwrap: (Long) -> Unit = {},
+    val summaryHint: String = "",
+    val bodyHint: String = "",
+)
+
+/** ▸ / ▾ in front of a toggle; [onClick] null when the whole row is the button. */
+@Composable
+private fun ToggleArrow(open: Boolean, onClick: (() -> Unit)?) {
+    val m = Modifier.padding(top = 2.dp).size(28.dp).clip(RoundedCornerShape(6.dp))
+    Box(if (onClick != null) m.clickable(onClick = onClick) else m, contentAlignment = Alignment.Center) {
+        Icon(if (open) ToggleOpenIcon else ToggleClosedIcon, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    Spacer(Modifier.size(4.dp))
 }
 
 /** A photo on its own line (left, centre or right), or beside its [side] text. */

@@ -35,5 +35,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Hands an attached file to another app while the vault is open, from memory: it is
+             never written out. Not exported; each file is reached only through a one-off
+             read grant. -->
+        <provider
+            android:name=".AttachmentProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

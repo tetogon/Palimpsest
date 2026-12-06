@@ -26,6 +26,20 @@ data class DocPhoto(
     val wraps get() = size != MdSize.L && align != MdAlign.CENTER
 }
 
+/**
+ * A toggle: [summary] always shows, [body] (Markdown) only while it is open. Stored as an HTML
+ * `<details>` block, which GitHub and Obsidian fold as well:
+ *
+ *     <details>
+ *     <summary>Summary</summary>
+ *
+ *     Body
+ *     </details>
+ *
+ * Whether it is open is not stored: opening one is not an edit.
+ */
+data class DocToggle(override val key: Long, val summary: String, val body: String) : DocBlock
+
 /** A table edited as a grid. [cells] row 0 is the header; every row has [align]'s length. */
 data class DocTable(override val key: Long, val cells: List<List<String>>, val align: List<MdAlign>) : DocBlock {
     val rows get() = cells.size
@@ -72,6 +86,51 @@ object Doc {
 
     fun key() = keys.incrementAndGet()
 
+    private val DETAILS_OPEN = Regex("""^\s*<details(\s+open)?\s*>\s*(<summary>(.*)</summary>)?\s*$""", RegexOption.IGNORE_CASE)
+    private val SUMMARY = Regex("""^\s*<summary>(.*)</summary>\s*$""", RegexOption.IGNORE_CASE)
+    private val DETAILS_CLOSE = Regex("""^\s*</details>\s*$""", RegexOption.IGNORE_CASE)
+
+    private fun unescape(s: String) = s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+    private fun escape(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    /** The toggle starting at line [at], and the line after it; null if there is none there. */
+    internal fun toggle(lines: List<String>, at: Int): Pair<DocToggle, Int>? {
+        val open = DETAILS_OPEN.matchEntire(lines[at]) ?: return null
+        var i = at + 1
+        val summary = if (open.groups[2] != null) {
+            open.groupValues[3]
+        } else {
+            val s = lines.getOrNull(i)?.let(SUMMARY::matchEntire) ?: return null
+            i++
+            s.groupValues[1]
+        }
+        // The matching </details>: nested toggles and code inside the body are skipped over.
+        var depth = 1
+        var code = false
+        val start = i
+        while (i < lines.size) {
+            val line = lines[i]
+            if (Md.FENCE.containsMatchIn(line)) code = !code
+            if (!code) {
+                if (DETAILS_OPEN.matches(line)) depth++
+                if (DETAILS_CLOSE.matches(line) && --depth == 0) break
+            }
+            i++
+        }
+        if (i >= lines.size) return null
+        var body = lines.subList(start, i)
+        if (body.firstOrNull()?.isBlank() == true) body = body.drop(1)
+        if (body.lastOrNull()?.isBlank() == true) body = body.dropLast(1)
+        return DocToggle(key(), unescape(summary).trim(), body.joinToString("\n")) to i + 1
+    }
+
+    fun toggleMarkdown(t: DocToggle): List<String> {
+        val head = listOf("<details>", "<summary>" + escape(t.summary.replace('\n', ' ').trim()) + "</summary>")
+        val body = t.body.trimEnd('\n')
+        return head + (if (body.isEmpty()) emptyList() else listOf("", body)) + "</details>"
+    }
+
     fun parse(body: String): List<DocBlock> {
         val lines = body.split('\n')
         val out = mutableListOf<DocBlock>()
@@ -84,6 +143,13 @@ object Doc {
         var code = false
         while (i < lines.size) {
             if (Md.FENCE.containsMatchIn(lines[i])) code = !code
+            val toggle = if (code) null else toggle(lines, i)
+            if (toggle != null) {
+                flush()
+                out += toggle.first
+                i = toggle.second
+                continue
+            }
             val table = if (code) null else Md.table(lines, i)
             if (table != null) {
                 flush()
@@ -132,6 +198,7 @@ object Doc {
                     // Otherwise a next line with a `|` in it would become a row.
                     if ((blocks.getOrNull(i + 1) as? DocText)?.text?.isNotEmpty() == true) parts += ""
                 }
+                is DocToggle -> parts += toggleMarkdown(b)
             }
         }
         return parts.joinToString("\n")
@@ -194,6 +261,20 @@ object Doc {
         }
         out[i] = next
         return out
+    }
+
+    fun updateToggle(blocks: List<DocBlock>, key: Long, change: (DocToggle) -> DocToggle): List<DocBlock> =
+        blocks.map { if (it.key == key && it is DocToggle) change(it) else it }
+
+    /** Turns toggle [key] back into plain text: its summary, then its body, between the texts around it. */
+    fun unwrap(blocks: List<DocBlock>, key: Long): Pair<List<DocBlock>, FocusRequest?> {
+        val i = blocks.indexOfFirst { it.key == key }
+        val t = blocks.getOrNull(i) as? DocToggle ?: return blocks to null
+        val before = blocks[i - 1] as DocText
+        val after = blocks[i + 1] as DocText
+        val merged = DocText(before.key, join(before.text, t.summary, t.body, after.text))
+        val at = if (before.text.isEmpty()) 0 else before.text.length + 1
+        return blocks.subList(0, i - 1) + merged + blocks.subList(i + 2, blocks.size) to FocusRequest(before.key, at)
     }
 
     fun updateTable(blocks: List<DocBlock>, key: Long, change: (DocTable) -> DocTable): List<DocBlock> =

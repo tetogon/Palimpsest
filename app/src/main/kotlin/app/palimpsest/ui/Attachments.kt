@@ -71,6 +71,13 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import android.view.TextureView
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.Slider
+import androidx.compose.ui.text.style.TextOverflow
+import android.graphics.SurfaceTexture
+import android.media.MediaPlayer
+import android.view.Surface as ViewSurface
+import app.palimpsest.MemorySource
 import app.palimpsest.InMemoryCamera
 import app.palimpsest.R
 import app.palimpsest.VoiceRecorder
@@ -79,6 +86,14 @@ import kotlinx.coroutines.delay
 
 val AttachmentInfo.isImage get() = mime.startsWith("image/")
 val AttachmentInfo.isAudio get() = mime.startsWith("audio/")
+val AttachmentInfo.isVideo get() = mime.startsWith("video/")
+
+/** 1.2 MB, 340 KB, 12 B. */
+fun formatSize(bytes: Long): String = when {
+    bytes >= 1024 * 1024 -> "%.1f MB".format(bytes / 1048576.0)
+    bytes >= 1024 -> "${bytes / 1024} KB"
+    else -> "$bytes B"
+}
 
 fun formatDuration(ms: Long): String {
     val s = (ms / 1000).coerceAtLeast(0)
@@ -114,6 +129,8 @@ fun AttachmentStrip(
     onOpenImage: (AttachmentInfo) -> Unit,
     onToggleVoice: (AttachmentInfo) -> Unit,
     onRemove: (AttachmentInfo) -> Unit,
+    onOpenVideo: (AttachmentInfo) -> Unit = {},
+    onOpenFile: (AttachmentInfo) -> Unit = {},
 ) {
     val fromText = drag.item?.docKey != null
     if (attachments.isEmpty() && !fromText) return
@@ -154,7 +171,16 @@ fun AttachmentStrip(
                         }
                         .graphicsLayer { alpha = if (lifted) 0.3f else 1f }
                         .pointerInput(a.attachmentId) {
-                            detectTapGestures(onTap = { if (a.isImage) onOpenImage(a) else onToggleVoice(a) })
+                            detectTapGestures(
+                                onTap = {
+                                    when {
+                                        a.isImage -> onOpenImage(a)
+                                        a.isVideo -> onOpenVideo(a)
+                                        a.isAudio -> onToggleVoice(a)
+                                        else -> onOpenFile(a)
+                                    }
+                                },
+                            )
                         }
                         .dragHandle(drag, coords, DragItem(a.attachmentId, null, a.isImage)) {
                             haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
@@ -184,6 +210,43 @@ private fun AttachmentTile(a: AttachmentInfo, playing: Boolean, loadThumb: suspe
     val shape = RoundedCornerShape(14.dp)
     if (a.isImage) {
         Thumbnail(a.attachmentId, loadThumb, Modifier.size(96.dp).clip(shape))
+    } else if (a.isVideo) {
+        val ratio = if (a.width > 0 && a.height > 0) a.width.toFloat() / a.height else 1f
+        Box(Modifier.height(96.dp).width((96 * ratio.coerceIn(0.75f, 1.8f)).dp).clip(shape)) {
+            if (a.hasThumbnail) {
+                Thumbnail(a.attachmentId, loadThumb, Modifier.fillMaxSize())
+            } else {
+                Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerHigh))
+            }
+            Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.5f), modifier = Modifier.align(Alignment.Center).size(36.dp)) {
+                Box(contentAlignment = Alignment.Center) { Icon(Icons.Filled.PlayArrow, stringResource(R.string.play), tint = Color.White) }
+            }
+            if (a.durationMs > 0) {
+                Text(
+                    formatDuration(a.durationMs),
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp)
+                        .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(4.dp)).padding(horizontal = 4.dp),
+                )
+            }
+        }
+    } else if (!a.isAudio) {
+        Surface(shape = shape, color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.height(96.dp).widthIn(min = 120.dp, max = 200.dp)) {
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.SpaceBetween) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(FileIcon, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        a.name.substringAfterLast('.', "").uppercase().take(5),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text(a.name.ifEmpty { a.mime }, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(formatSize(a.size), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
     } else {
         Surface(
             shape = shape,
@@ -193,9 +256,12 @@ private fun AttachmentTile(a: AttachmentInfo, playing: Boolean, loadThumb: suspe
             Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(if (playing) PauseIcon else Icons.Filled.PlayArrow, stringResource(R.string.play), Modifier.size(32.dp))
                 Spacer(Modifier.width(8.dp))
-                Column {
-                    Icon(MicIcon, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Column(Modifier.widthIn(max = 150.dp)) {
+                    Icon(if (a.name.isEmpty()) MicIcon else FileIcon, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text(formatDuration(a.durationMs), style = MaterialTheme.typography.titleMedium)
+                    if (a.name.isNotEmpty()) {
+                        Text(a.name, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
         }
@@ -342,5 +408,155 @@ fun VoiceRecordDialog(onDone: (ByteArray, Long) -> Unit, onDismiss: () -> Unit) 
             }, enabled = !failed) { Text(stringResource(R.string.done)) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+/**
+ * A video, played full screen from memory ([MemorySource]): nothing is written out. Tap
+ * pauses and resumes; the slider seeks.
+ */
+@Composable
+fun VideoPlayer(a: AttachmentInfo, load: suspend (String) -> ByteArray?, onClose: () -> Unit) {
+    val bytes by produceState<ByteArray?>(null, a.attachmentId) { value = load(a.attachmentId) }
+    val player = remember { arrayOfNulls<MediaPlayer>(1) }
+    var playing by remember { mutableStateOf(false) }
+    var duration by remember { mutableLongStateOf(a.durationMs) }
+    var position by remember { mutableLongStateOf(0L) }
+    var seeking by remember { mutableStateOf<Float?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) {
+        onDispose {
+            player[0]?.let { runCatching { it.stop() }; it.release() }
+            player[0] = null
+            bytes?.fill(0)
+        }
+    }
+    LaunchedEffect(playing) {
+        while (playing) {
+            player[0]?.let { p -> runCatching { position = p.currentPosition.toLong() } }
+            delay(200)
+        }
+    }
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(Modifier.fillMaxSize().background(Color.Black).systemBarsPadding()) {
+            val data = bytes
+            if (data == null || failed) {
+                if (failed) {
+                    Text(stringResource(R.string.video_failed), color = Color.White, modifier = Modifier.align(Alignment.Center).padding(24.dp))
+                } else {
+                    CircularProgressIndicator(Modifier.align(Alignment.Center))
+                }
+            } else {
+                val ratio = if (a.width > 0 && a.height > 0) a.width.toFloat() / a.height else 16f / 9f
+                AndroidView(
+                    factory = { context ->
+                        TextureView(context).apply {
+                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                override fun onSurfaceTextureAvailable(texture: SurfaceTexture, w: Int, h: Int) {
+                                    runCatching {
+                                        val p = MediaPlayer()
+                                        p.setDataSource(MemorySource(data))
+                                        p.setSurface(ViewSurface(texture))
+                                        p.setOnCompletionListener {
+                                            playing = false
+                                            position = duration
+                                        }
+                                        p.prepare()
+                                        if (p.duration > 0) duration = p.duration.toLong()
+                                        p.start()
+                                        player[0] = p
+                                        playing = true
+                                    }.onFailure { failed = true }
+                                }
+
+                                override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, w: Int, h: Int) = Unit
+                                override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+                                    player[0]?.let { runCatching { it.stop() }; it.release() }
+                                    player[0] = null
+                                    playing = false
+                                    return true
+                                }
+
+                                override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+                            }
+                        }
+                    },
+                    modifier = Modifier.align(Alignment.Center).fillMaxWidth().aspectRatio(ratio.coerceIn(0.3f, 3f))
+                        .pointerInput(Unit) {
+                            detectTapGestures {
+                                val p = player[0] ?: return@detectTapGestures
+                                if (p.isPlaying) {
+                                    p.pause()
+                                    playing = false
+                                } else {
+                                    if (position >= duration && duration > 0) p.seekTo(0)
+                                    p.start()
+                                    playing = true
+                                }
+                            }
+                        },
+                )
+                if (!playing) {
+                    Icon(Icons.Filled.PlayArrow, null, Modifier.align(Alignment.Center).size(64.dp), tint = Color.White.copy(alpha = 0.8f))
+                }
+                Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    Slider(
+                        value = seeking ?: if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f,
+                        onValueChange = { seeking = it },
+                        onValueChangeFinished = {
+                            seeking?.let { f ->
+                                val to = (f * duration).toLong()
+                                player[0]?.seekTo(to.toInt())
+                                position = to
+                            }
+                            seeking = null
+                        },
+                    )
+                    Text(
+                        formatDuration(seeking?.let { (it * duration).toLong() } ?: position) + " / " + formatDuration(duration),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+            IconButton(onClick = onClose, modifier = Modifier.align(Alignment.TopEnd).padding(8.dp)) {
+                Icon(Icons.Filled.Close, stringResource(R.string.close), tint = Color.White)
+            }
+        }
+    }
+}
+
+/** An attached file: open it in another app (from memory) or save a plain copy. */
+@Composable
+fun FileDialog(a: AttachmentInfo, onOpen: () -> Unit, onSave: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(FileIcon, null) },
+        title = { Text(a.name.ifEmpty { a.mime }, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column {
+                Text(a.mime + " · " + formatSize(a.size), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(onClick = onOpen).padding(vertical = 12.dp, horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(OpenInNewIcon, null, tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(16.dp))
+                    Text(stringResource(R.string.file_open_with), style = MaterialTheme.typography.bodyLarge)
+                }
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(onClick = onSave).padding(vertical = 12.dp, horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(DownloadIcon, null, tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(16.dp))
+                    Text(stringResource(R.string.file_save_copy), style = MaterialTheme.typography.bodyLarge)
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(stringResource(R.string.file_leaves_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) } },
     )
 }
