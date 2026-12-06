@@ -81,9 +81,18 @@ the test vectors in `test-vectors/`, taken from the reference implementation on 
 1. The string is normalised to Unicode **NFC** and encoded as UTF-8. Spaces at the ends are
    **not** trimmed: that is the interface's business, the format leaves the password as is.
 2. `P = crypto_pwhash(32, password, salt, ARGON_OPS, ARGON_MEM, ARGON2ID13)`.
-3. `K_pw_loc  = kdf(P, id=1, CTX_PW)`, `K_pw_wrap = kdf(P, id=2, CTX_PW)`.
+3. With a key file (optional, per vault):
+   `D = crypto_generichash(32, first 1 MiB of the file)` (the whole file if shorter, never
+   empty), then `P = crypto_generichash(32, msg = "plmp1-keyfile" ‖ D, key = P)`.
+4. `K_pw_loc  = kdf(P, id=1, CTX_PW)`, `K_pw_wrap = kdf(P, id=2, CTX_PW)`.
 
 Exactly one Argon2id run per unlock attempt, whatever is in the file.
+
+A key file only changes which KEYWRAP the password finds: nothing in the container marks a
+vault that needs one, and a vault without one is unchanged. The same password with and
+without a key file opens two different vaults. A key file is added, replaced or removed like
+a password change (§11.4). Only the first MiB counts so that any file, however large, can be
+one, as in VeraCrypt.
 
 ### 3.2 Vault key
 
@@ -275,7 +284,9 @@ Bodies are Markdown. A photo placed in the text is a line of its own,
 lines right after it, up to the first blank line, are the text beside it. A link to another
 entry is `[text](note:<entry_id>)`, to a folder `[text](folder:<entry_id>)`. A folder has no
 text of its own: its `body` holds only the links it makes. Lines starting with `:-: ` and `--: ` are centred and
-right-aligned.
+right-aligned. A toggle is an HTML `<details>` block: a `<details>` line, a
+`<summary>…</summary>` line (`<`, `>`, `&` escaped), the folded Markdown, and a
+`</details>` line. Whether it is open is not stored.
 
 ### 6.4 BLOB, an attachment (key `K_enc`)
 
@@ -298,11 +309,14 @@ The reference in a PUT (`attachment`, tag 0x09, repeatable, nested TLV):
 | 0x05 | `thumb_seed` | 16 bytes, optional |
 | 0x06 | `thumb_parts` | u32, together with 0x05 |
 | 0x07 | `duration_ms` | u64, for audio |
-| 0x08 / 0x09 | `width` / `height` | u32, for images |
+| 0x08 / 0x09 | `width` / `height` | u32, for images and videos |
+| 0x0A | `name` | UTF-8, the file's name for attached files, without a path |
 
 A BLOB that no operation in memory refers to is dead and is overwritten as in §8.2. In
-`manual` mode it waits for "Erase now" while a replaced revision refers to it. The app's
-limit is 25 MiB per attachment.
+`manual` mode it waits for "Erase now" while a replaced revision refers to it. The core's
+limit is 25 MiB per attachment. The app takes videos and files up to 8 MiB: the largest
+burst of chaff (2048 blocks, §9), so one such attachment in a hidden vault makes the file
+grow by no more than chaff alone sometimes does.
 
 To open an attachment, the nonces of its parts are looked up in the index. Only those are
 decrypted: BLOB blocks are not touched at unlock.
@@ -335,6 +349,13 @@ new.supersedes = ⋃(h.supersedes ∪ {h.op_id}) over every head the editor saw
 * Several PUT heads are a **conflict** (concurrent edits). The head with the largest
   `(hlc, session_id)` is shown, with a note "there is another version". A conflict is
   resolved by a new PUT that replaces both.
+* Attachments (§6.4) and tags of concurrent PUT heads are merged into the head shown, and so
+  into the PUT that replaces them, whether or not the text differs: three-way against the
+  latest common ancestor still in the log (in its `supersedes` and theirs), keyed by the
+  attachment's seed and the tag's folded form. What both have, plus what either added since
+  that ancestor, stays; what one removed since then goes. With no common ancestor left (purged,
+  §8.2) the union is taken: a removed photo may come back, a photo added on either device is
+  never lost. Order: the shown head's, then what only the other added.
 * A PUT concurrent with a DELETE keeps the entry (add wins): no edit is lost.
 
 The full set of ancestors costs 16 bytes per edit. For a diary, where an entry is edited a
@@ -374,8 +395,16 @@ the protocol are described separately. Requirements for a transport:
 
 The Android app's transport is one document reached through the system file picker (a file in
 Google Drive, Proton Drive, a Cryptomator vault, a Syncthing folder), so the app needs no
-network permission. One sync: read the document, merge it in, write the whole container back,
-skipping the write when the document already holds exactly this container. Merging needs no
+network permission. One sync: read the document, merge it in, then write into it what it
+lacks, in place: every block of the document whose `r` is here with another nonce (erased or
+shredded here since) is overwritten with the block from here, then the blocks whose `r` it
+does not have are appended, in their order here. Afterwards the document has the same blocks,
+by `r` and content, as this container, in another order, which does not matter (§7.2). A block
+that changes keeps its `r` but never its whole nonce, so nonces alone say what to write. The
+whole container is written instead when the document's provider gives no seekable file, when
+the document has a torn tail or changed length since it was read, or when more than half its
+blocks would be overwritten. Nothing is written when the document already has the same
+blocks. Merging needs no
 password, so a sync runs with or without an open vault: when the app starts, when a vault is
 unlocked, when the app goes to the background and on demand. Past 50 MiB of new blocks it
 waits for the user's yes. A device joins by restoring from the document first: merging needs

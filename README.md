@@ -42,6 +42,11 @@ anyone holding the file:
   and to-dos. Swipe between them.
 - Markdown editor with live styling. Markers like `**` and `#` hide except on the line
   you are editing. Formatting bar, alignment, and one undo history for the whole entry.
+- Type `/` (or tap + in the bar) for a menu of everything that can be inserted: headings,
+  lists, checklists, toggles, tables, code and formula blocks, a divider, links, today's
+  date, photos, videos, files and voice notes. Typing after `/` filters it.
+- Toggle lists that fold their content away, stored as `<details>` so GitHub and Obsidian
+  fold them too.
 - LaTeX formulas, `$…$` in a line and `$$…$$` on their own, drawn natively in read mode
   and on the cards.
 - Tables in the GitHub syntax, with column alignment, and code blocks highlighted by
@@ -50,15 +55,25 @@ anyone holding the file:
   reaches the gallery. Photos are cropped and rotated before they are stored, and EXIF
   (including GPS) is dropped. Drag a photo into the text and place it left, centre or right
   in three sizes, with text beside it.
+- Videos and any other files, up to 8 MB each: as much as the file grows by itself with
+  chaff at most, so one attachment in a hidden vault does not stand out. Videos play inside
+  the app from memory; other files open in another app straight from memory (nothing is
+  written out) or can be saved as a plain copy.
 - Links between entries and folders (type `[[`, or the links panel of an entry, which shows
   both directions as a list or a graph), backlinks, and a graph of links where folders are
   squares. In the graph you drag one entry onto another to link them, and again to unlink.
-- Folders inside folders to any depth, tags, pins, colours, search with `#tag` filters, and
-  search inside an entry that fades everything but the matches. A trash with 30-day expiry.
+- Folders inside folders to any depth, tags, pins, colours, and a trash with 30-day expiry.
+- Search runs inside the Rust core. Results from every section come in one list, each with
+  the text around the match, and can be narrowed to one section or to a folder with its
+  subfolders. `#tag` filters, and search inside an entry that fades everything but the matches.
 
 **Vaults**
 - Create a vault, change its password, delete it (its blocks are overwritten with random
   bytes in place).
+- An optional key file per vault: the vault opens only with the password and the file
+  together, so a copy of the container plus a guessed password is not enough. Any file
+  works (only its first megabyte counts), or the app makes a random one. Nothing in the
+  container says whether a vault has one. Added, replaced or removed with the password.
 - A one-shot duress rule: "on the next opening of this vault, destroy the vault with
   password X". The rule stores only the target's locators, never its keys, and removes
   itself after firing.
@@ -71,7 +86,9 @@ anyone holding the file:
 - Sync without internet access: the whole container is kept in step with one file in Google
   Drive, Proton Drive, a Cryptomator vault or a Syncthing folder, reached through the system
   file picker. Copies merge by taking the union of their blocks, so no password is needed and
-  hidden vaults sync without showing. "Merge with a copy" does the same once, by hand.
+  hidden vaults sync without showing. Only the blocks the file lacks are written into it, when
+  its provider allows writing in place. Photos, files and tags added to one entry on two phones
+  are all kept. "Merge with a copy" does the same once, by hand.
 - Export of one vault as Markdown files in a ZIP, unencrypted, behind a clear warning.
 
 **Android hygiene**

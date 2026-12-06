@@ -28,7 +28,7 @@ Ground rules:
 
 ## Stage 3. Search
 - [x] Search inside an entry that fades everything but the matches, and jumps to them
-- [ ] Snippets around the match in the list, filter by folder and section
+- [x] Snippets around the match in the list, filter by folder and section
 
 ## Stage 4. Editor
 - [x] Markdown: headings, bold, italic, strikethrough, lists, checkboxes, quotes, code, links
