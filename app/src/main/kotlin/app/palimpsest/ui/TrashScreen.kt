@@ -54,10 +54,10 @@ fun TrashScreen(ui: UiState, vm: AppViewModel) {
     Scaffold(
         topBar = {
             if (picker.active) {
-                SelectionBar(ui.selection.size, vm::clearSelection, vm::selectAll) {
+                SelectionBar(ui.selection.size, vm::clearSelection, vm::selectAll, actions = {
                     IconButton(onClick = vm::restoreSelected) { Icon(RestoreIcon, stringResource(R.string.restore)) }
                     IconButton(onClick = { confirm = true }) { Icon(Icons.Filled.Delete, stringResource(R.string.delete_forever)) }
-                }
+                })
             } else {
                 TopAppBar(
                     title = { Text(stringResource(R.string.trash)) },

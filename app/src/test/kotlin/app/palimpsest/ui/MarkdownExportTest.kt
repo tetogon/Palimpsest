@@ -12,7 +12,7 @@ class MarkdownExportTest {
     private fun entry(id: String, kind: EntryKind, title: String, body: String, folder: String? = null, day: Int? = null) = EntryDetail(
         entryId = id, kind = kind, title = title, body = body, diaryDate = day, createdMs = 0, updatedMs = 0,
         done = false, folderId = folder, color = 0, pinned = false, trashedMs = null, attachments = emptyList(),
-        tags = listOf("work"), conflictBody = null,
+        tags = listOf("work"), conflictBody = null, dueDate = null, repeat = null,
     )
 
     @Test

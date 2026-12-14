@@ -1,5 +1,7 @@
 package app.palimpsest.ui
 
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -58,7 +60,8 @@ enum class MdSize(val fraction: Float) { S(0.38f), M(0.62f), L(1f) }
 /** Block-level Markdown, the subset the editor's toolbar produces. */
 sealed interface MdBlock {
     data class Heading(val level: Int, val text: String, val align: MdAlign = MdAlign.START) : MdBlock
-    data class Paragraph(val text: String, val align: MdAlign = MdAlign.START) : MdBlock
+    /** [indent]: levels moved in (two spaces each in the source). */
+    data class Paragraph(val text: String, val align: MdAlign = MdAlign.START, val indent: Int = 0) : MdBlock
     /** An attachment placed in the text: `![center m](att:<id>)` on its own line. */
     data class Embed(val id: String, val align: MdAlign, val size: MdSize) : MdBlock
     data class Bullet(val indent: Int, val text: String) : MdBlock
@@ -170,19 +173,43 @@ object Md {
     val DISPLAY_MATH = Regex("""^\s*\$\$(.+)\$\$\s*$""")
     val MATH_FENCE = Regex("""^\s*\$\$\s*$""")
 
-    fun parse(body: String): List<MdBlock> {
+    fun parse(body: String): List<MdBlock> = parseLines(body).first
+
+    /** The blocks of [body], and for each the index of the source line it starts on. */
+    fun parseLines(body: String): Pair<List<MdBlock>, List<Int>> {
         val lines = body.split('\n')
         val out = mutableListOf<MdBlock>()
+        val starts = mutableListOf<Int>()
         val para = StringBuilder()
         var paraAlign = MdAlign.START
+        var paraIndent = 0
+        var paraStart = 0
+        var at = 0
+        fun add(b: MdBlock) {
+            out += b
+            starts += at
+        }
         fun flush() {
-            if (para.isNotEmpty()) out += MdBlock.Paragraph(para.toString(), paraAlign)
+            if (para.isNotEmpty()) {
+                out += MdBlock.Paragraph(para.toString(), paraAlign, paraIndent)
+                starts += paraStart
+            }
             para.clear()
             paraAlign = MdAlign.START
+            paraIndent = 0
+        }
+        /** Starts a paragraph, or continues the one going on. */
+        fun paragraph(text: String, align: MdAlign, indent: Int) {
+            if (para.isNotEmpty() && (paraAlign != align || paraIndent != indent)) flush()
+            if (para.isEmpty()) paraStart = at else para.append('\n')
+            para.append(text)
+            paraAlign = align
+            paraIndent = indent
         }
         var i = 0
         while (i < lines.size) {
             val line = lines[i]
+            at = i
             if (FENCE.containsMatchIn(line)) {
                 flush()
                 val lang = FENCE_LANG.find(line)?.groupValues?.get(1).orEmpty().lowercase()
@@ -193,21 +220,21 @@ object Md {
                     code.append(lines[i])
                     i++
                 }
-                out += MdBlock.Code(code.toString(), lang)
+                add(MdBlock.Code(code.toString(), lang))
                 i++
                 continue
             }
             val table = table(lines, i)
             if (table != null) {
                 flush()
-                out += table.first
+                add(table.first)
                 i = table.second
                 continue
             }
             val display = DISPLAY_MATH.matchEntire(line)
             if (display != null) {
                 flush()
-                out += MdBlock.Math(display.groupValues[1].trim())
+                add(MdBlock.Math(display.groupValues[1].trim()))
                 i++
                 continue
             }
@@ -215,7 +242,7 @@ object Md {
                 val close = (i + 1 until lines.size).firstOrNull { MATH_FENCE.matches(lines[it]) }
                 if (close != null) {
                     flush()
-                    out += MdBlock.Math(lines.subList(i + 1, close).joinToString("\n").trim())
+                    add(MdBlock.Math(lines.subList(i + 1, close).joinToString("\n").trim()))
                     i = close + 1
                     continue
                 }
@@ -223,7 +250,7 @@ object Md {
             val embed = parseEmbed(line)
             if (embed != null) {
                 flush()
-                out += embed
+                add(embed)
                 i++
                 continue
             }
@@ -233,15 +260,12 @@ object Md {
             val heading = HEADING.matchEntire(text)
             if (heading != null) {
                 flush()
-                out += MdBlock.Heading(heading.groupValues[1].length, heading.groupValues[2], align)
+                add(MdBlock.Heading(heading.groupValues[1].length, heading.groupValues[2], align))
                 i++
                 continue
             }
             if (alignMatch != null && text.isNotBlank()) {
-                if (para.isNotEmpty() && paraAlign != align) flush()
-                if (para.isNotEmpty()) para.append('\n')
-                para.append(text)
-                paraAlign = align
+                paragraph(text, align, 0)
                 i++
                 continue
             }
@@ -251,32 +275,33 @@ object Md {
             val quote = QUOTE.matchEntire(line)
             when {
                 line.isBlank() -> flush()
-                RULE.matches(line) -> { flush(); out += MdBlock.Rule }
+                RULE.matches(line) -> { flush(); add(MdBlock.Rule) }
                 task != null -> {
                     flush()
-                    out += MdBlock.Task(task.groupValues[1].length / 2, task.groupValues[2] != " ", task.groupValues[3], i)
+                    add(MdBlock.Task(task.groupValues[1].length / 2, task.groupValues[2] != " ", task.groupValues[3], i))
                 }
-                bullet != null -> { flush(); out += MdBlock.Bullet(bullet.groupValues[1].length / 2, bullet.groupValues[3]) }
+                bullet != null -> { flush(); add(MdBlock.Bullet(bullet.groupValues[1].length / 2, bullet.groupValues[3])) }
                 numbered != null -> {
                     flush()
-                    out += MdBlock.Numbered(numbered.groupValues[1].length / 2, numbered.groupValues[2], numbered.groupValues[4])
+                    add(MdBlock.Numbered(numbered.groupValues[1].length / 2, numbered.groupValues[2], numbered.groupValues[4]))
                 }
                 quote != null -> {
                     flush()
                     val last = out.lastOrNull()
                     if (last is MdBlock.Quote) out[out.lastIndex] = MdBlock.Quote(last.text + "\n" + quote.groupValues[1])
-                    else out += MdBlock.Quote(quote.groupValues[1])
+                    else add(MdBlock.Quote(quote.groupValues[1]))
                 }
                 else -> {
-                    if (para.isNotEmpty() && paraAlign != MdAlign.START) flush()
-                    if (para.isNotEmpty()) para.append('\n')
-                    para.append(line)
+                    // Lines moved in with spaces (two a level, a tab as one) are indented paragraphs.
+                    val lead = line.takeWhile { it == ' ' || it == '\t' }
+                    val indent = (lead.count { it == ' ' } + 2 * lead.count { it == '\t' }) / 2
+                    paragraph(if (indent > 0) line.trimStart() else line, MdAlign.START, indent)
                 }
             }
             i++
         }
         flush()
-        return out
+        return out to starts
     }
 
     /** Ticks or unticks the task on source line [line]. */
@@ -464,8 +489,11 @@ fun MarkdownText(
     onLink: (String) -> Unit,
     modifier: Modifier = Modifier,
     find: List<String> = emptyList(),
+    /** A tap or a long press on a block, with the source line it starts on: to edit there. */
+    onPress: ((line: Int) -> Unit)? = null,
 ) {
-    val blocks = remember(body) { Md.parse(body) }
+    val parsed = remember(body) { Md.parseLines(body) }
+    val blocks = parsed.first
     val scheme = MaterialTheme.colorScheme
     val body1 = ReadingStyle.copy(color = scheme.onSurface)
     val dim = scheme.onSurface.copy(alpha = 0.32f)
@@ -492,12 +520,21 @@ fun MarkdownText(
     )
 
     @Composable
-    fun paragraph(block: MdBlock.Paragraph, m: Modifier = Modifier) =
-        FindText(inl(block.text), find, style = body1, textAlign = block.align.textAlign(), modifier = m, inlineContent = tex(block.text))
+    fun paragraph(block: MdBlock.Paragraph, m: Modifier = Modifier) = FindText(
+        inl(block.text), find, style = body1, textAlign = block.align.textAlign(),
+        modifier = m.padding(start = (block.indent * 20).dp), inlineContent = tex(block.text),
+    )
 
     Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        for (block in blocks) {
-            when (block) {
+        for ((index, block) in blocks.withIndex()) {
+            val line = parsed.second[index]
+            // Links and check boxes take their own taps first.
+            val press = if (onPress != null) {
+                Modifier.fillMaxWidth().pointerInput(line, onPress) {
+                    detectTapGestures(onTap = { onPress(line) }, onLongPress = { onPress(line) })
+                }
+            } else Modifier
+            Box(press) { when (block) {
                 is MdBlock.Embed -> Unit // photos are blocks of their own (see Doc)
                 is MdBlock.Heading -> heading(block, Modifier.fillMaxWidth())
                 is MdBlock.Paragraph -> paragraph(block, Modifier.fillMaxWidth())
@@ -562,7 +599,7 @@ fun MarkdownText(
                     )
                 }
                 MdBlock.Rule -> HorizontalDivider(Modifier.padding(vertical = 6.dp))
-            }
+            } }
         }
     }
 }

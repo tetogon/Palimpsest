@@ -46,6 +46,10 @@ pub const T_PINNED: u8 = 0x13;
 pub const T_TRASHED: u8 = 0x14;
 /// Place of a folder in the folder row, u32 LE (absent = after the placed ones, by name).
 pub const T_ORDER: u8 = 0x15;
+/// Due date of a to-do: u32 LE, days since 1970-01-01 in the phone's calendar.
+pub const T_DUE: u8 = 0x16;
+/// How a to-do repeats (see [crate::repeat::Repeat::encode]); needs [T_DUE].
+pub const T_REPEAT: u8 = 0x17;
 
 /// PUT TLV: attachment reference, repeatable, nested TLV (spec §6.4).
 pub const T_ATTACHMENT: u8 = 0x09;

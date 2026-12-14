@@ -10,6 +10,8 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.zIndex
 import androidx.compose.foundation.BorderStroke
@@ -66,6 +68,7 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -130,6 +133,9 @@ internal class Picker(
     val active get() = selection.isNotEmpty()
     fun isPicked(id: String) = id in selection
     fun tap(id: String) = if (active) onToggle(id) else onOpen(id)
+
+    /** Picks [id] without the haptic tick (the caller gave one). */
+    fun select(id: String) = onToggle(id)
     fun longPress(id: String) {
         if (!active) haptic()
         onToggle(id)
@@ -146,7 +152,7 @@ internal fun rememberPicker(selection: Set<String>, onOpen: (String) -> Unit, on
     return Picker(selection, onOpen, onToggle) { haptic.performHapticFeedback(HapticFeedbackType.LongPress) }
 }
 
-private enum class HomeDialog { DELETE, COLOR, MOVE, NEW_FOLDER, SORT, TAG, SEARCH_FOLDER }
+private enum class HomeDialog { DELETE, COLOR, MOVE, NEW_FOLDER, NEW_FOLDER_MOVE, SORT, TAG, SEARCH_FOLDER }
 
 @Composable
 fun HomeScreen(ui: UiState, vm: AppViewModel) {
@@ -172,6 +178,28 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
     BackHandler(enabled = openFolder != null && ui.section == EntryKind.NOTE) { vm.setFolderFilter(openFolder?.parentId) }
     BackHandler(enabled = picker.active, onBack = vm::clearSelection)
 
+    // Long press and drag: notes and folders onto folders.
+    val drag = remember { DragMove() }
+    val homeHaptic = LocalHapticFeedback.current
+    drag.accepts = { c, t -> canDrop(c, t, ui.folders) }
+    drag.onHover = { homeHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
+    val dropped: (Carried, String) -> Unit = { c, target ->
+        val folder = target.takeIf { it != TOP_LEVEL }
+        when (c) {
+            is Carried.Notes -> vm.moveNotes(c.ids, folder)
+            is Carried.FolderItem -> vm.moveFolder(c.id, folder)
+        }
+    }
+    var origin by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+
+    val nextDue = ui.nextDue
+    val nextDueText = nextDue?.let { stringResource(R.string.next_due, it.title.ifBlank { stringResource(R.string.untitled) }, dueLabel(it.day, today())) }
+    LaunchedEffect(nextDue) {
+        if (nextDueText != null) {
+            snackbar.showSnackbar(nextDueText)
+            vm.nextDueShown()
+        }
+    }
     LaunchedEffect(ui.justTrashed) {
         val n = ui.justTrashed.size
         if (n > 0) {
@@ -184,18 +212,20 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
         }
     }
 
+    Box(Modifier.fillMaxSize().onGloballyPositioned { origin = it.positionInRoot() }) {
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             if (picker.active) {
-                SelectionBar(ui.selection.size, vm::clearSelection, vm::selectAll) {
+                SelectionBar(ui.selection.size, vm::clearSelection, vm::selectAll) { close ->
                     if (ui.section == EntryKind.NOTE) {
-                        IconButton(onClick = vm::togglePinSelected) { Icon(PinIcon, stringResource(R.string.pin)) }
-                        IconButton(onClick = { dialog = HomeDialog.COLOR }) { Icon(PaletteIcon, stringResource(R.string.color)) }
-                        IconButton(onClick = { dialog = HomeDialog.MOVE }) { Icon(FolderIcon, stringResource(R.string.move_to_folder)) }
+                        MenuAction(close, R.string.move_to_folder, FolderIcon) { dialog = HomeDialog.MOVE }
+                        MenuAction(close, R.string.pin, PinIcon, vm::togglePinSelected)
+                        MenuAction(close, R.string.color, PaletteIcon) { dialog = HomeDialog.COLOR }
                     }
-                    IconButton(onClick = { dialog = HomeDialog.TAG }) { Icon(TagIcon, stringResource(R.string.add_tag)) }
-                    IconButton(onClick = vm::trashSelected) { Icon(Icons.Filled.Delete, stringResource(R.string.to_trash)) }
+                    MenuAction(close, R.string.add_tag, TagIcon) { dialog = HomeDialog.TAG }
+                    HorizontalDivider()
+                    MenuAction(close, R.string.to_trash, Icons.Filled.Delete, vm::trashSelected)
                 }
             } else {
                 SearchBar(
@@ -291,6 +321,7 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
                             ui.folders, ui.folderFilter, vm::setFolderFilter,
                             onNew = { dialog = HomeDialog.NEW_FOLDER }, onEdit = { editFolder = it },
                             onReorder = vm::reorderFolders,
+                            drag = drag, onDrop = dropped,
                         )
                         FolderPath(ui.folders.path(ui.folderFilter), vm::setFolderFilter)
                     }
@@ -310,6 +341,9 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
                                 allFolders = ui.folders,
                                 onOpenFolder = vm::setFolderFilter,
                                 onEditFolder = { editFolder = it },
+                                drag = drag,
+                                onDrop = dropped,
+                                selection = ui.selection,
                             )
                             calendar -> DiaryCalendar(pageItems, picker, calendarDay, { calendarDay = it }, onWrite = { vm.newEntry(EntryKind.DIARY, it) })
                             kind == EntryKind.DIARY -> DiaryTimeline(pageItems, picker)
@@ -320,11 +354,17 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
             }
         }
     }
+    DragGhost(drag, origin)
+    }
 
     val close = { dialog = null }
     when (dialog) {
         HomeDialog.COLOR -> ColorDialog(current = null, onPick = { vm.colorSelected(it); close() }, onDismiss = close)
-        HomeDialog.MOVE -> FolderPickerDialog(ui.folders, current = null, onPick = { vm.moveSelected(it); close() }, onDismiss = close)
+        HomeDialog.MOVE -> FolderPickerDialog(
+            ui.folders, current = null, onPick = { vm.moveSelected(it); close() }, onDismiss = close,
+            onCreate = { dialog = HomeDialog.NEW_FOLDER_MOVE },
+        )
+        HomeDialog.NEW_FOLDER_MOVE -> NameDialog(R.string.new_folder, "", onDone = { vm.moveSelectedToNewFolder(it); close() }, onDismiss = { dialog = HomeDialog.MOVE })
         HomeDialog.NEW_FOLDER -> NameDialog(R.string.new_folder, "", onDone = { vm.createFolder(it); close() }, onDismiss = close)
         HomeDialog.SORT -> SortDialog(ui.appSettings.sort, onPick = { vm.setSort(it); close() }, onDismiss = close)
         HomeDialog.TAG -> TagDialog(ui.tags, onAdd = { vm.tagSelected(it); close() }, onDismiss = close)
@@ -427,9 +467,25 @@ private fun SearchBar(
     }
 }
 
-/** Replaces the search bar while entries are selected. */
 @Composable
-internal fun SelectionBar(count: Int, onClose: () -> Unit, onSelectAll: () -> Unit, actions: @Composable () -> Unit) {
+private fun MenuAction(close: () -> Unit, label: Int, icon: ImageVector, action: () -> Unit) = DropdownMenuItem(
+    text = { Text(stringResource(label)) },
+    leadingIcon = { Icon(icon, null) },
+    onClick = { close(); action() },
+)
+
+/**
+ * Replaces the search bar while entries are selected: how many, [actions] as icons, and the
+ * rest behind the three dots, "select all" first. [menu] gets a function closing the menu.
+ */
+@Composable
+internal fun SelectionBar(
+    count: Int,
+    onClose: () -> Unit,
+    onSelectAll: () -> Unit,
+    actions: @Composable () -> Unit = {},
+    menu: @Composable (close: () -> Unit) -> Unit = {},
+) {
     Surface(
         modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
         shape = RoundedCornerShape(28.dp),
@@ -444,8 +500,19 @@ internal fun SelectionBar(count: Int, onClose: () -> Unit, onSelectAll: () -> Un
                 modifier = Modifier.weight(1f),
                 maxLines = 1,
             )
-            IconButton(onClick = onSelectAll) { Icon(Icons.Filled.Done, stringResource(R.string.select_all)) }
             actions()
+            var open by remember { mutableStateOf(false) }
+            Box {
+                IconButton(onClick = { open = true }) { Icon(Icons.Filled.MoreVert, stringResource(R.string.more)) }
+                DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.select_all)) },
+                        leadingIcon = { Icon(SelectAllIcon, null) },
+                        onClick = { open = false; onSelectAll() },
+                    )
+                    menu { open = false }
+                }
+            }
         }
     }
 }
@@ -493,8 +560,13 @@ private fun FolderRow(
     onNew: () -> Unit,
     onEdit: (Folder) -> Unit,
     onReorder: (List<String>) -> Unit,
+    drag: DragMove,
+    onDrop: (Carried, String) -> Unit,
 ) {
     val folders = remember(all) { all.filter { it.parentId == null } }
+    val drop by rememberUpdatedState(onDrop)
+    val bounds = remember { mutableMapOf<String, androidx.compose.ui.geometry.Rect>() }
+    val pullOut = with(LocalDensity.current) { 44.dp.toPx() }
     val top = all.path(current).firstOrNull()?.folderId
     // One state for the whole life of the row: a drag's handler must keep seeing it after a
     // swap. It follows the folders from outside whenever no drag is going on.
@@ -515,13 +587,20 @@ private fun FolderRow(
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState(), enabled = dragging == null).padding(horizontal = 16.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Chip(stringResource(R.string.all_notes), current == null, onClick = { onSelect(null) })
+        Box(Modifier.dropTarget(drag, TOP_LEVEL).dropLift(drag.hover == TOP_LEVEL)) {
+            Chip(stringResource(R.string.all_notes), current == null, onClick = { onSelect(null) }, hot = drag.hover == TOP_LEVEL)
+        }
         for (f in order) {
             key(f.folderId) {
                 val lifted = dragging == f.folderId
                 Box(
                     Modifier
-                        .onGloballyPositioned { widths[f.folderId] = it.size.width.toFloat() }
+                        .onGloballyPositioned {
+                            widths[f.folderId] = it.size.width.toFloat()
+                            bounds[f.folderId] = it.boundsInRoot()
+                        }
+                        .dropTarget(drag, f.folderId)
+                        .dropLift(drag.hover == f.folderId)
                         .zIndex(if (lifted) 1f else 0f)
                         .graphicsLayer {
                             translationX = if (lifted) offset else 0f
@@ -533,15 +612,36 @@ private fun FolderRow(
                         // Keyed by the folder only: a key that changed with the order restarted the
                         // handler at every swap and so cancelled the drag.
                         .pointerInput(f.folderId) {
+                            // Pulled up or down out of the row, the chip is carried onto a folder.
+                            var free = false
+                            var start = androidx.compose.ui.geometry.Offset.Zero
+                            var total = androidx.compose.ui.geometry.Offset.Zero
                             detectDragGesturesAfterLongPress(
-                                onDragStart = {
+                                onDragStart = { at ->
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     dragging = f.folderId
                                     offset = 0f
                                     moved = false
+                                    free = false
+                                    start = (bounds[f.folderId]?.topLeft ?: androidx.compose.ui.geometry.Offset.Zero) + at
+                                    total = androidx.compose.ui.geometry.Offset.Zero
                                 },
                                 onDrag = { change, amount ->
                                     change.consume()
+                                    total += amount
+                                    if (free) {
+                                        drag.move(amount)
+                                        return@detectDragGesturesAfterLongPress
+                                    }
+                                    if (kotlin.math.abs(total.y) > pullOut) {
+                                        free = true
+                                        moved = true
+                                        dragging = null
+                                        offset = 0f
+                                        order = saved
+                                        drag.start(Carried.FolderItem(f.folderId, f.name), start + total)
+                                        return@detectDragGesturesAfterLongPress
+                                    }
                                     offset += amount.x
                                     if (kotlin.math.abs(offset) > slop) moved = true
                                     val i = order.indexOfFirst { it.folderId == f.folderId }
@@ -557,6 +657,11 @@ private fun FolderRow(
                                     }
                                 },
                                 onDragEnd = {
+                                    if (free) {
+                                        free = false
+                                        drag.end()?.let { (c, target) -> drop(c, target) }
+                                        return@detectDragGesturesAfterLongPress
+                                    }
                                     dragging = null
                                     offset = 0f
                                     val current = order.firstOrNull { it.folderId == f.folderId } ?: f
@@ -566,6 +671,8 @@ private fun FolderRow(
                                     }
                                 },
                                 onDragCancel = {
+                                    if (free) drag.cancel()
+                                    free = false
                                     dragging = null
                                     offset = 0f
                                     order = saved
@@ -573,7 +680,7 @@ private fun FolderRow(
                             )
                         },
                 ) {
-                    Chip(folderLabel(f), top == f.folderId, icon = FolderIcon, onClick = null)
+                    Chip(folderLabel(f), top == f.folderId, icon = FolderIcon, onClick = null, hot = drag.hover == f.folderId)
                 }
             }
         }
@@ -609,21 +716,40 @@ private fun FolderPath(path: List<Folder>, onSelect: (String?) -> Unit) {
     }
 }
 
-/** A folder inside the open one: tap opens it, long press renames, moves or deletes it. */
-@OptIn(ExperimentalFoundationApi::class)
+/**
+ * A folder inside the open one: tap opens it; long press renames, moves or deletes it, or,
+ * held and dragged, carries it into another folder. Notes and folders drop into it.
+ */
 @Composable
-private fun FolderCard(f: Folder, subfolders: Int, onOpen: () -> Unit, onEdit: () -> Unit) {
+private fun FolderCard(
+    f: Folder,
+    subfolders: Int,
+    onOpen: () -> Unit,
+    onEdit: () -> Unit,
+    drag: DragMove,
+    onDrop: (Carried, String) -> Unit,
+) {
     val shape = RoundedCornerShape(16.dp)
-    val haptic = LocalHapticFeedback.current
     val colors = MaterialTheme.colorScheme
+    val hot = drag.hover == f.folderId
+    val carried = (drag.carried as? Carried.FolderItem)?.id == f.folderId
     Surface(
         shape = shape,
-        color = colors.surfaceContainerLow,
-        border = BorderStroke(1.dp, colors.outlineVariant),
-        modifier = Modifier.clip(shape).combinedClickable(
-            onClick = onOpen,
-            onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); onEdit() },
-        ),
+        color = if (hot) colors.primaryContainer else colors.surfaceContainerLow,
+        border = if (hot) BorderStroke(2.dp, colors.primary) else BorderStroke(1.dp, colors.outlineVariant),
+        modifier = Modifier
+            .dropTarget(drag, f.folderId)
+            .dropLift(hot)
+            .graphicsLayer { alpha = if (carried) 0.4f else 1f }
+            .clip(shape)
+            .carryable(
+                drag, f.folderId,
+                onTap = onOpen,
+                onHold = onEdit,
+                carry = { Carried.FolderItem(f.folderId, f.name) },
+                onDrop = onDrop,
+                holdOnRelease = true,
+            ),
     ) {
         Column(Modifier.fillMaxWidth().padding(14.dp)) {
             Icon(FolderIcon, null, Modifier.size(32.dp), tint = colors.primary)
@@ -648,14 +774,30 @@ private fun FolderCard(f: Folder, subfolders: Int, onOpen: () -> Unit, onEdit: (
 /** [onClick] null: the chip only draws, its parent handles touches (dragging folders). */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Chip(label: String, selected: Boolean, icon: ImageVector? = null, onClick: (() -> Unit)?, onLongClick: (() -> Unit)? = null) {
+private fun Chip(
+    label: String,
+    selected: Boolean,
+    icon: ImageVector? = null,
+    onClick: (() -> Unit)?,
+    onLongClick: (() -> Unit)? = null,
+    /** Something is held over it, to be dropped in. */
+    hot: Boolean = false,
+) {
     val shape = RoundedCornerShape(12.dp)
     val colors = MaterialTheme.colorScheme
     Surface(
         shape = shape,
-        color = if (selected) colors.secondaryContainer else Color.Transparent,
-        contentColor = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant,
-        border = if (selected) null else BorderStroke(1.dp, colors.outlineVariant),
+        color = when {
+            hot -> colors.primary
+            selected -> colors.secondaryContainer
+            else -> Color.Transparent
+        },
+        contentColor = when {
+            hot -> colors.onPrimary
+            selected -> colors.onSecondaryContainer
+            else -> colors.onSurfaceVariant
+        },
+        border = if (selected || hot) null else BorderStroke(1.dp, colors.outlineVariant),
         modifier = Modifier.clip(shape).let { m -> if (onClick != null) m.combinedClickable(onClick = onClick, onLongClick = onLongClick) else m },
     ) {
         Row(Modifier.height(36.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -679,7 +821,15 @@ private fun NotesGrid(
     allFolders: List<Folder> = emptyList(),
     onOpenFolder: (String) -> Unit = {},
     onEditFolder: (Folder) -> Unit = {},
+    drag: DragMove = remember { DragMove() },
+    onDrop: (Carried, String) -> Unit = { _, _ -> },
+    selection: Set<String> = emptySet(),
 ) {
+    val untitled = stringResource(R.string.untitled)
+    // Held and dragged: the selected notes, with this one.
+    val carry = { e: EntrySummary ->
+        Carried.Notes((selection + e.entryId).toList(), e.title.ifBlank { e.preview.lineSequence().firstOrNull().orEmpty() }.ifBlank { untitled })
+    }
     if (items.isEmpty() && folders.isEmpty()) return EmptyState(Icons.AutoMirrored.Filled.List, R.string.empty_notes, R.string.empty_notes_hint)
     val pinned = items.filter { it.pinned }
     val others = items.filter { !it.pinned }
@@ -690,16 +840,20 @@ private fun NotesGrid(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         items(folders, key = { "f-" + it.folderId }) { f ->
-            FolderCard(f, allFolders.count { it.parentId == f.folderId }, onOpen = { onOpenFolder(f.folderId) }, onEdit = { onEditFolder(f) })
+            FolderCard(
+                f, allFolders.count { it.parentId == f.folderId },
+                onOpen = { onOpenFolder(f.folderId) }, onEdit = { onEditFolder(f) },
+                drag = drag, onDrop = onDrop,
+            )
         }
         if (pinned.isNotEmpty()) {
             item(key = "h-pinned", span = StaggeredGridItemSpan.FullLine) { GridHeader(R.string.pinned) }
-            items(pinned, key = { it.entryId }) { e -> NoteCard(e, picker, loadThumb) }
+            items(pinned, key = { it.entryId }) { e -> NoteCard(e, picker, loadThumb, drag, { carry(e) }, onDrop) }
             if (others.isNotEmpty()) {
                 item(key = "h-others", span = StaggeredGridItemSpan.FullLine) { GridHeader(R.string.others) }
             }
         }
-        items(others, key = { it.entryId }) { e -> NoteCard(e, picker, loadThumb) }
+        items(others, key = { it.entryId }) { e -> NoteCard(e, picker, loadThumb, drag, { carry(e) }, onDrop) }
     }
 }
 
@@ -714,8 +868,16 @@ private fun GridHeader(text: Int) {
 }
 
 @Composable
-private fun NoteCard(e: EntrySummary, picker: Picker, loadThumb: suspend (String) -> android.graphics.Bitmap?) {
+private fun NoteCard(
+    e: EntrySummary,
+    picker: Picker,
+    loadThumb: suspend (String) -> android.graphics.Bitmap?,
+    drag: DragMove,
+    carry: () -> Carried,
+    onDrop: (Carried, String) -> Unit,
+) {
     val picked = picker.isPicked(e.entryId)
+    val carried = (drag.carried as? Carried.Notes)?.ids?.contains(e.entryId) == true
     val shape = RoundedCornerShape(16.dp)
     val tint = noteColor(e.color)
     Surface(
@@ -730,7 +892,17 @@ private fun NoteCard(e: EntrySummary, picker: Picker, loadThumb: suspend (String
             tint != null -> null
             else -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
         },
-        modifier = Modifier.clip(shape).pickable(picker, e.entryId),
+        modifier = Modifier
+            .graphicsLayer { alpha = if (carried) 0.4f else 1f }
+            .clip(shape)
+            .carryable(
+                drag, e.entryId,
+                onTap = { picker.tap(e.entryId) },
+                // Selects it at once; dragging then carries the whole selection.
+                onHold = { if (!picker.isPicked(e.entryId)) picker.select(e.entryId) },
+                carry = carry,
+                onDrop = onDrop,
+            ),
     ) {
         Box {
           Column {
@@ -988,7 +1160,11 @@ private fun TodoList(
     /** Tasks are being added from the quick line: the list scrolls to each new one. */
     follow: Boolean = false,
 ) {
-    val open = items.filter { !it.done }
+    // What is due today or was due before comes first, oldest first; the rest keep their order.
+    val today = today()
+    val open = items.filter { !it.done }.sortedWith(
+        compareBy<EntrySummary> { e -> e.dueDate?.takeIf { it <= today } ?: Int.MAX_VALUE },
+    )
     val done = items.filter { it.done }
     val list = rememberLazyListState()
     val known = remember { HashSet<String>() }
@@ -1103,6 +1279,22 @@ private fun TodoRow(e: EntrySummary, picker: Picker, onSetDone: (String, Boolean
                 if (e.preview.isNotBlank()) {
                     PreviewText(e.preview.lineSequence().first(), MaterialTheme.typography.bodySmall, MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                 }
+                val due = e.dueDate
+                if (due != null && !e.done) {
+                    val today = today()
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
+                        val color = if (overdue(due, e.done, today)) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                        Icon(EventIcon, null, Modifier.size(14.dp), tint = color)
+                        Spacer(Modifier.width(4.dp))
+                        Text(dueLabel(due, today), style = MaterialTheme.typography.labelMedium, color = color)
+                        e.repeat?.let { r ->
+                            Spacer(Modifier.width(10.dp))
+                            Icon(RepeatIcon, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.width(4.dp))
+                            Text(repeatLabel(r), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                        }
+                    }
+                }
             }
             if (picked) PickedBadge(Modifier.padding(end = 8.dp))
         }
@@ -1163,6 +1355,8 @@ internal fun FolderPickerDialog(
     exclude: Set<String> = emptySet(),
     title: Int = R.string.move_to_folder,
     none: Int = R.string.no_folder,
+    /** Offers a new folder at the end of the list. */
+    onCreate: (() -> Unit)? = null,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1176,6 +1370,9 @@ internal fun FolderPickerDialog(
                     Box(Modifier.padding(start = (16 * minOf(f.depth.toInt(), 6)).dp)) {
                         PickRow(f.name, FolderIcon, selected = f.folderId == current) { onPick(f.folderId) }
                     }
+                }
+                if (onCreate != null) {
+                    item { PickRow(stringResource(R.string.new_folder), Icons.Filled.Add, selected = false, onClick = onCreate) }
                 }
             }
         },
@@ -1202,7 +1399,7 @@ private fun PickRow(label: String, icon: ImageVector?, selected: Boolean, onClic
 }
 
 @Composable
-private fun NameDialog(title: Int, initial: String, onDone: (String) -> Unit, onDismiss: () -> Unit) {
+internal fun NameDialog(title: Int, initial: String, onDone: (String) -> Unit, onDismiss: () -> Unit) {
     var name by remember { mutableStateOf(initial) }
     AlertDialog(
         onDismissRequest = onDismiss,

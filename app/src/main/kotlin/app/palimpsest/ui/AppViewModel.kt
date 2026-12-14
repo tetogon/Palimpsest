@@ -56,10 +56,15 @@ data class Draft(
     val tags: List<String> = emptyList(),
     /** Body of a concurrent version, offered for merging (spec §7.1). */
     val conflictBody: String? = null,
+    /** To-dos: days since 1970-01-01. */
+    val dueDate: Int? = null,
+    val repeat: app.palimpsest.ffi.Repeat? = null,
 ) {
     val dirty get() = title != savedTitle || body != savedBody
     val empty get() = title.isBlank() && body.isBlank()
 }
+
+data class NextDue(val title: String, val day: Int)
 
 /** [uri] of a copy to merge, or null for the sync file; [blocks] it would add. */
 data class LargeMerge(val uri: Uri?, val blocks: UInt)
@@ -126,6 +131,8 @@ data class UiState(
     val syncName: String? = null,
     /** A merge or a sync that would add more than the limit, waiting for the user's yes. */
     val largeMerge: LargeMerge? = null,
+    /** A repeating to-do was ticked off in the list and moved to this day; shown once. */
+    val nextDue: NextDue? = null,
     /** The sync document holds another container; offer to restore this phone from it. */
     val joinSync: Boolean = false,
     /** Blocks of replaced revisions waiting for "erase now" (manual mode). */
@@ -411,6 +418,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             entryId = id, kind = e.kind, title = e.title, body = e.body, savedTitle = e.title, savedBody = e.body,
             done = e.done, diaryDate = e.diaryDate, updatedMs = e.updatedMs, folderId = e.folderId,
             color = e.color, pinned = e.pinned, attachments = e.attachments, tags = e.tags, conflictBody = e.conflictBody,
+            dueDate = e.dueDate, repeat = e.repeat,
         )
         _ui.update { it.copy(screen = Screen.Editor(draft, back = back), links = session.noteLinks()) }
     }
@@ -487,6 +495,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun moveSelected(folderId: String?) = onSelection { s, ids -> s.moveToFolder(ids, folderId) }
 
+    /** Dragged onto a folder (null: out of every folder); the selection is done with. */
+    fun moveNotes(ids: List<String>, folderId: String?) = quiet {
+        val session = repo.session.value ?: return@quiet
+        session.moveToFolder(ids, folderId)
+        _ui.update { it.copy(selection = emptySet()) }
+        refresh(session)
+    }
+
     fun restoreSelected() = onSelection { s, ids -> s.restore(ids) }
 
     /** Permanent; only offered in the trash. */
@@ -509,6 +525,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val id = session.createFolder(name.trim(), _ui.value.folderFilter)
             _ui.update { it.copy(folderFilter = id) }
             refresh(session)
+        }
+    }
+
+    /** A new top-level folder, and the entry being edited moved into it. */
+    fun createFolderForDraft(name: String) {
+        if (name.isBlank()) return
+        quiet {
+            val session = repo.session.value ?: return@quiet
+            val id = session.createFolder(name.trim(), null)
+            refresh(session)
+            withMain { setDraftFolder(id) }
+        }
+    }
+
+    /** A new folder where the list is, and the selected notes moved into it. */
+    fun moveSelectedToNewFolder(name: String) {
+        if (name.isBlank()) return
+        onSelection { s, ids ->
+            val id = s.createFolder(name.trim(), _ui.value.folderFilter)
+            s.moveToFolder(ids, id)
         }
     }
 
@@ -568,8 +604,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Tick from the list; `done` is the new state. */
     fun setDone(id: String, done: Boolean) = quiet {
         val session = repo.session.value ?: return@quiet
-        session.setDone(id, done)
+        if (done) {
+            // A repeating one stays open, on its next day.
+            val next = session.complete(id, today())
+            if (next != null) {
+                val title = _ui.value.entries.firstOrNull { it.entryId == id }?.title.orEmpty()
+                _ui.update { it.copy(nextDue = NextDue(title, next)) }
+            }
+        } else {
+            session.setDone(id, false)
+        }
         refresh(session)
+    }
+
+    fun nextDueShown() = _ui.update { it.copy(nextDue = null) }
+
+    /** A new date moves the series: what the rule took from the old date it takes from this one. */
+    fun setDraftDue(day: Int?) = editDraft { d -> d.copy(dueDate = day, repeat = if (day == null) null else d.repeat?.let { reanchor(it, d.dueDate) }) }
+
+    /** [start]: the day the series starts; without one, a to-do without a date gets its first day from today. */
+    fun setDraftRepeat(rule: app.palimpsest.ffi.Repeat?, start: Int? = null) = editDraft { d ->
+        d.copy(repeat = rule, dueDate = start ?: d.dueDate ?: rule?.let { firstDay(it, today()) })
     }
 
     fun quickAddTodo(text: String) {
@@ -581,7 +636,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun toggleDraftDone() = editDraft { it.copy(done = !it.done) }
+    /** Ticking a repeating to-do moves it to its next day instead; it stays open. */
+    fun toggleDraftDone() {
+        val d = draft() ?: return
+        val rule = d.repeat
+        val due = d.dueDate
+        if (d.done || rule == null || due == null) return editDraft { it.copy(done = !it.done) }
+        quiet {
+            val session = repo.session.value ?: return@quiet
+            saveDraft(session)
+            val id = draft()?.entryId ?: return@quiet
+            val moved = session.complete(id, today())
+            editDraft { it.copy(dueDate = moved ?: it.dueDate, done = moved == null) }
+        }
+    }
 
     // ---- Tags -------------------------------------------------------------------------------
 
@@ -1154,7 +1222,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             d.entryId
         }
         val ids = listOf(id)
-        if (d.kind == EntryKind.TODO) session.setDone(id, d.done)
+        if (d.kind == EntryKind.TODO) {
+            session.setDone(id, d.done)
+            session.setDue(ids, d.dueDate)
+            if (d.dueDate != null) session.setRepeat(id, d.repeat, today())
+        }
         if (d.kind == EntryKind.DIARY && d.diaryDate != null) session.setDiaryDate(id, d.diaryDate)
         session.setPinned(ids, d.pinned)
         session.setColor(ids, d.color)

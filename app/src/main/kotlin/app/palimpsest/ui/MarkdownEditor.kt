@@ -519,6 +519,34 @@ class MdController {
         view?.setSelection((ls + out.length).coerceAtMost(text.length))
     }
 
+    /**
+     * Moves the lines holding the selection one level in (two spaces) or out, as in an
+     * outliner: list items nest, plain lines indent. An alignment prefix stays first.
+     */
+    fun indent(out: Boolean) = edit { text, s, e ->
+        val (ls, _) = lineBounds(text, s)
+        val (_, le) = lineBounds(text, e)
+        val lines = text.substring(ls, le).split('\n')
+        var firstShift = 0
+        var total = 0
+        val changed = lines.mapIndexed { i, line ->
+            val prefix = Md.ALIGN.find(line)?.value.orEmpty()
+            val rest = line.substring(prefix.length)
+            val next = when {
+                line.isBlank() && lines.size > 1 -> line
+                !out -> prefix + "  " + rest
+                rest.startsWith("\t") -> prefix + rest.substring(1)
+                else -> prefix + rest.removePrefix(rest.takeWhile { it == ' ' }.take(2))
+            }
+            val shift = next.length - line.length
+            if (i == 0) firstShift = shift
+            total += shift
+            next
+        }.joinToString("\n")
+        text.replace(ls, le, changed)
+        view?.setSelection((s + firstShift).coerceIn(ls, text.length), (e + total).coerceIn(ls, text.length).coerceAtLeast((s + firstShift).coerceIn(ls, text.length)))
+    }
+
     enum class ListKind {
         BULLET, NUMBERED, TASK, QUOTE;
 
@@ -560,7 +588,10 @@ class MdController {
             )
             else -> return
         }
-        if (content.isBlank()) {
+        if (content.isBlank() && indent.length >= 2) {
+            // Empty nested item: one level out, as in an outliner.
+            text.replace(ls, newline + 1, indent.dropLast(2) + prefix.let { if (numbered != null) "1${numbered.groupValues[3]} " else it })
+        } else if (content.isBlank()) {
             text.replace(ls, newline + 1, "") // empty item: drop it and end the list
         } else {
             text.insert(newline + 1, indent + prefix)
@@ -581,8 +612,19 @@ class MdController {
 private class MarkdownEditText(context: Context) : SecureEditText(context) {
     var onCursor: (() -> Unit)? = null
     var onBackAtStart: (() -> Unit)? = null
+    /** Tab and Shift+Tab on a hardware keyboard: true to move in, false to move out. */
+    var onTab: ((Boolean) -> Unit)? = null
 
     private val atStart get() = selectionStart == 0 && selectionEnd == 0
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        val tab = onTab
+        if (tab != null && keyCode == KeyEvent.KEYCODE_TAB && !event.isCtrlPressed && !event.isAltPressed) {
+            tab(!event.isShiftPressed)
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
 
     override fun onSelectionChanged(selStart: Int, selEnd: Int) {
         super.onSelectionChanged(selStart, selEnd)
@@ -754,6 +796,7 @@ fun MarkdownEditField(
                     revealCursor()
                 }
                 onBackAtStart = { back?.invoke() }
+                onTab = { inward -> controller.indent(out = !inward) }
                 setText(value)
                 echo.emitted = value
                 controller.view = this
@@ -832,6 +875,8 @@ fun FormatBar(
     tools: (@Composable RowScope.() -> Unit)? = null,
     onInsert: (() -> Unit)? = null,
     inserting: Boolean = false,
+    /** Shown in place of the word count: puts the keyboard away. */
+    onHideKeyboard: (() -> Unit)? = null,
 ) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, modifier = modifier.fillMaxWidth()) {
         Row(Modifier.navigationBarsPadding(), verticalAlignment = Alignment.CenterVertically) {
@@ -855,6 +900,8 @@ fun FormatBar(
                     IconTool(BulletListIcon, R.string.md_bullets) { controller.list(MdController.ListKind.BULLET) }
                     IconTool(NumberedListIcon, R.string.md_numbers) { controller.list(MdController.ListKind.NUMBERED) }
                     IconTool(CheckBoxIcon, R.string.md_tasks) { controller.list(MdController.ListKind.TASK) }
+                    IconTool(IndentIcon, R.string.md_indent) { controller.indent(out = false) }
+                    IconTool(OutdentIcon, R.string.md_outdent) { controller.indent(out = true) }
                     IconTool(QuoteIcon, R.string.md_quote) { controller.list(MdController.ListKind.QUOTE) }
                     IconTool(CodeIcon, R.string.md_code) { controller.wrap("`") }
                     TextTool("∑", stringResource(R.string.md_formula), FontWeight.Normal) { controller.wrap("$") }
@@ -866,7 +913,9 @@ fun FormatBar(
             VerticalDivider(Modifier.height(24.dp))
             IconButton(onClick = onUndo, enabled = canUndo) { Icon(UndoIcon, stringResource(R.string.undo)) }
             IconButton(onClick = onRedo, enabled = canRedo) { Icon(RedoIcon, stringResource(R.string.redo)) }
-            if (tools == null) {
+            if (onHideKeyboard != null) {
+                IconButton(onClick = onHideKeyboard) { Icon(KeyboardHideIcon, stringResource(R.string.hide_keyboard)) }
+            } else if (tools == null) {
                 Text(
                     pluralStringResource(R.plurals.word_count, words, words),
                     style = MaterialTheme.typography.labelSmall,

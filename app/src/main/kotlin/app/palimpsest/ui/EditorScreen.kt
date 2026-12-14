@@ -51,6 +51,7 @@ import android.net.Uri
 import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -85,6 +86,9 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -125,7 +129,7 @@ import java.util.Locale
 
 // ---- Editor -------------------------------------------------------------------------------
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
     val folders = ui.folders
@@ -287,6 +291,14 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
         }
     }
     val rootView = LocalView.current
+    /** Puts the keyboard away, whichever field has it. */
+    fun hideKeyboard() {
+        rootView.findFocus()?.clearFocus()
+        rootView.context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(rootView.windowToken, 0)
+    }
+    // Left open, it would stay over the list after the entry closes or over the reader.
+    DisposableEffect(Unit) { onDispose { hideKeyboard() } }
+    LaunchedEffect(editing) { if (!editing) hideKeyboard() }
     fun leaveCell() {
         rootView.findFocus()?.let { v ->
             v.clearFocus()
@@ -525,28 +537,49 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                         IconButton(onClick = vm::closeEditor) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back)) }
                     },
                     actions = {
-                        IconButton(onClick = { finding = !finding }) { Icon(Icons.Filled.Search, stringResource(R.string.find_in_entry)) }
-                        IconButton(onClick = { linksOpen = true }) { Icon(NoteLinkIcon, stringResource(R.string.links_title)) }
-                        IconButton(onClick = { editing = !editing; selected = null }) {
-                            if (editing) Icon(EyeIcon, stringResource(R.string.md_read)) else Icon(Icons.Filled.Edit, stringResource(R.string.md_edit))
-                        }
                         if (draft.kind == EntryKind.TODO) {
                             Checkbox(checked = draft.done, onCheckedChange = { vm.toggleDraftDone() })
                         }
-                        if (isNote) {
-                            IconButton(onClick = vm::toggleDraftPinned) {
-                                Icon(
-                                    PinIcon, stringResource(R.string.pin),
-                                    tint = if (draft.pinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            IconButton(onClick = { dialog = "color" }) {
-                                Icon(PaletteIcon, stringResource(R.string.color), tint = tint ?: MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            IconButton(onClick = { dialog = "folder" }) { Icon(FolderIcon, stringResource(R.string.move_to_folder)) }
+                        IconButton(onClick = { finding = !finding }) { Icon(Icons.Filled.Search, stringResource(R.string.find_in_entry)) }
+                        IconButton(onClick = { editing = !editing; selected = null }) {
+                            if (editing) Icon(EyeIcon, stringResource(R.string.md_read)) else Icon(Icons.Filled.Edit, stringResource(R.string.md_edit))
                         }
-                        if (draft.entryId != null) {
-                            IconButton(onClick = vm::deleteEntry) { Icon(Icons.Filled.Delete, stringResource(R.string.to_trash)) }
+                        var menu by remember { mutableStateOf(false) }
+                        Box {
+                            IconButton(onClick = { hideKeyboard(); menu = true }) { Icon(Icons.Filled.MoreVert, stringResource(R.string.more)) }
+                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.links_title)) },
+                                    leadingIcon = { Icon(NoteLinkIcon, null) },
+                                    onClick = { menu = false; linksOpen = true },
+                                )
+                                if (isNote) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(if (draft.pinned) R.string.unpin else R.string.pin)) },
+                                        leadingIcon = {
+                                            Icon(PinIcon, null, tint = if (draft.pinned) MaterialTheme.colorScheme.primary else LocalContentColor.current)
+                                        },
+                                        onClick = { menu = false; vm.toggleDraftPinned() },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.color)) },
+                                        leadingIcon = { Icon(PaletteIcon, null, tint = tint ?: LocalContentColor.current) },
+                                        onClick = { menu = false; dialog = "color" },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.move_to_folder)) },
+                                        leadingIcon = { Icon(FolderIcon, null) },
+                                        onClick = { menu = false; dialog = "folder" },
+                                    )
+                                }
+                                if (draft.entryId != null) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.to_trash)) },
+                                        leadingIcon = { Icon(Icons.Filled.Delete, null) },
+                                        onClick = { menu = false; vm.deleteEntry() },
+                                    )
+                                }
+                            }
                         }
                     },
                 )
@@ -589,6 +622,9 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
             @Composable
             fun attachments() {
                 if (ui.attaching) LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 4.dp))
+                if (draft.kind == EntryKind.TODO) {
+                    TaskSchedule(draft.dueDate, draft.repeat, draft.done, onDue = { hideKeyboard(); dialog = "due" }, onRepeat = { hideKeyboard(); dialog = "repeat" })
+                }
                 EntryTags(draft.tags, editable = editing, onAdd = { dialog = "tag" }, onRemove = vm::removeDraftTag)
                 AttachmentStrip(
                     loose, ui.playingId, vm::thumbnail, editable = editing, drag = drag,
@@ -696,6 +732,11 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                         onUndo = ::undo, onRedo = ::redo,
                         onNoteLink = { active?.let { linking = it to false } },
                         onTable = ::insertTable,
+                        onHideKeyboard = {
+                            insertOpen = false
+                            active?.closeSlash()
+                            hideKeyboard()
+                        },
                         tools = if (focusedTable != null && focusedCell != null) {
                             {
                                 TableTools(
@@ -730,7 +771,10 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                     Modifier.fillMaxSize().padding(padding)
                         .onGloballyPositioned { readTop = it.positionInWindow().y }
                         .verticalScroll(scroll)
-                        .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { editing = true }
+                        .combinedClickable(
+                            interactionSource = remember { MutableInteractionSource() }, indication = null,
+                            onLongClick = { editing = true },
+                        ) { editing = true }
                         .padding(horizontal = 20.dp, vertical = 4.dp),
                 ) {
                     header()
@@ -763,6 +807,10 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                             onLink = followLink,
                             find = find,
                             toggles = toggles,
+                            onEditAt = { key, offset ->
+                                editing = true
+                                if (key != Long.MIN_VALUE) focus = FocusRequest(key, offset)
+                            },
                         )
                     }
                     Backlinks(draft.entryId, ui, onOpen = vm::openLinked, onOpenFolder = vm::openFolder)
@@ -781,7 +829,13 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
     }
     when (dialog) {
         "color" -> ColorDialog(draft.color, onPick = { vm.setDraftColor(it); dialog = null }, onDismiss = { dialog = null })
-        "folder" -> FolderPickerDialog(folders, draft.folderId, onPick = { vm.setDraftFolder(it); dialog = null }, onDismiss = { dialog = null })
+        "folder" -> FolderPickerDialog(
+            folders, draft.folderId, onPick = { vm.setDraftFolder(it); dialog = null }, onDismiss = { dialog = null },
+            onCreate = { dialog = "new-folder" },
+        )
+        "new-folder" -> NameDialog(R.string.new_folder, "", onDone = { name -> vm.createFolderForDraft(name); dialog = null }, onDismiss = { dialog = "folder" })
+        "due" -> DueDialog(draft.dueDate, onPick = { vm.setDraftDue(it); dialog = null }, onDismiss = { dialog = null })
+        "repeat" -> RepeatDialog(draft.repeat, draft.dueDate, onPick = { rule, start -> vm.setDraftRepeat(rule, start); dialog = null }, onDismiss = { dialog = null })
         "tag" -> TagDialog(ui.tags, onAdd = { vm.addDraftTag(it); dialog = null }, onDismiss = { dialog = null })
         "date" -> DiaryDateDialog(draft.diaryDate, onPick = { vm.setDraftDiaryDate(it); dialog = null }, onDismiss = { dialog = null })
         "attach" -> AttachDialog(

@@ -1671,3 +1671,32 @@ fn an_attached_file_keeps_its_name_without_a_path() {
     assert_eq!(e.attachments[0].name, "report.pdf");
     assert_eq!(e.attachments[0].mime, "application/pdf");
 }
+
+#[test]
+fn a_repeating_to_do_moves_to_its_next_date_when_ticked() {
+    use crate::repeat::{days, Repeat, RepeatUnit};
+    let f = Fixture::new();
+    let s = create(&f.open(), "pw");
+    let id = s.save(None, EntryKind::Todo, None, "water the plants".into(), "".into()).unwrap();
+    let mon = days(2026, 12, 7) as i32;
+    // Without a rule, ticking just ticks.
+    let once = s.save(None, EntryKind::Todo, None, "once".into(), "".into()).unwrap();
+    assert_eq!(s.complete(once.clone(), mon).unwrap(), None);
+    assert!(s.entry(once).unwrap().unwrap().done);
+    // A rule with no due date starts on its first day; Monday and Thursday.
+    let rule = Repeat { unit: RepeatUnit::Week, every: 1, weekdays: 0b1001, day: 0 };
+    s.set_repeat(id.clone(), Some(rule.clone()), mon + 1).unwrap();
+    let e = s.entry(id.clone()).unwrap().unwrap();
+    assert_eq!((e.due_date, e.repeat), (Some(mon + 3), Some(rule)));
+    assert_eq!(s.complete(id.clone(), mon + 3).unwrap(), Some(mon + 7));
+    let e = s.entry(id.clone()).unwrap().unwrap();
+    assert!(!e.done, "it stays open");
+    assert_eq!(e.due_date, Some(mon + 7));
+    // Clearing the due date stops it repeating.
+    s.set_due(vec![id.clone()], None).unwrap();
+    let e = s.entry(id.clone()).unwrap().unwrap();
+    assert_eq!((e.due_date, e.repeat), (None, None));
+    assert_eq!(s.complete(id.clone(), mon).unwrap(), None);
+    assert!(s.set_due(vec![id.clone()], Some(-1)).is_err());
+    assert!(s.set_repeat(id, Some(Repeat { unit: RepeatUnit::Day, every: 0, weekdays: 0, day: 0 }), mon).is_err());
+}

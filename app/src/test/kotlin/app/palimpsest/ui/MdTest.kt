@@ -162,4 +162,22 @@ class MdTest {
     fun words() {
         assertEquals(4, Md.wordCount("Привет, мир! It's"))
     }
+
+    @Test
+    fun indentedLinesAreIndentedParagraphs() {
+        // Two spaces or a tab make one level; lines on the same level join.
+        val (blocks, lines) = Md.parseLines("top\n  inner\n  more\n\tdeeper\n    two\nback")
+        assertEquals(
+            listOf("top" to 0, "inner\nmore\ndeeper" to 1, "two" to 2, "back" to 0),
+            blocks.map { (it as MdBlock.Paragraph).text to it.indent },
+        )
+        assertEquals(listOf(0, 1, 4, 5), lines)
+    }
+
+    @Test
+    fun lineEnds() {
+        assertEquals(3, lineEnd("abc\ndef", 0))
+        assertEquals(7, lineEnd("abc\ndef", 1))
+        assertEquals(7, lineEnd("abc\ndef", 5))
+    }
 }

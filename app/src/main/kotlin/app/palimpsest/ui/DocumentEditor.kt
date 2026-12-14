@@ -1,5 +1,7 @@
 package app.palimpsest.ui
 
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.material3.Text
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.clickable
@@ -426,6 +428,7 @@ fun DocumentEditor(
 }
 
 /** The entry body in read mode, laid out exactly as in the editor. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DocumentView(
     doc: List<DocBlock>,
@@ -436,25 +439,37 @@ fun DocumentView(
     onLink: (String) -> Unit,
     find: List<String> = emptyList(),
     toggles: ToggleState = ToggleState(),
+    /** A press on text: the field to edit (as the editor keys it) and the cursor offset. */
+    onEditAt: ((key: Long, offset: Int) -> Unit)? = null,
 ) {
+    fun at(key: Long, text: String): ((Int) -> Unit)? = onEditAt?.let { f -> { line -> f(key, lineEnd(text, line)) } }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         for (b in doc) {
             key(b.key) {
                 when (b) {
-                    is DocText -> if (b.text.isNotBlank()) MarkdownText(b.text, { onToggleTask(b.key, it) }, onLink, find = find)
+                    is DocText -> if (b.text.isNotBlank()) MarkdownText(b.text, { onToggleTask(b.key, it) }, onLink, find = find, onPress = at(b.key, b.text))
                     is DocPhoto -> {
                         val info = attachments.firstOrNull { it.attachmentId == b.id && it.isImage }
                         if (info != null) {
-                            PhotoRow(b, Modifier, { m -> EmbeddedPhoto(info, loadImage, onOpen = { onOpen(b.id) }, modifier = m) }) { m ->
-                                MarkdownText(b.side, { onToggleTask(-b.key, it) }, onLink, m, find = find)
+                            PhotoRow(b, Modifier, { m ->
+                                EmbeddedPhoto(
+                                    info, loadImage, onOpen = { onOpen(b.id) }, modifier = m,
+                                    onLongPress = onEditAt?.let { f -> { f(-b.key, b.side.length) } },
+                                )
+                            }) { m ->
+                                MarkdownText(b.side, { onToggleTask(-b.key, it) }, onLink, m, find = find, onPress = at(-b.key, b.side))
                             }
                         }
                     }
-                    is DocTable -> MarkdownText(b.markdown().joinToString("\n"), {}, onLink, find = find)
+                    is DocTable -> MarkdownText(b.markdown().joinToString("\n"), {}, onLink, find = find, onPress = onEditAt?.let { f -> { _ -> f(Long.MIN_VALUE, 0) } })
                     is DocToggle -> Column(Modifier.fillMaxWidth()) {
                         val open = toggles.isOpen(b.key)
+                        // A tap folds it; a long press edits its title.
                         Row(
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { toggles.onToggle(b.key) },
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).combinedClickable(
+                                onClick = { toggles.onToggle(b.key) },
+                                onLongClick = onEditAt?.let { f -> { f(b.key, b.summary.length) } },
+                            ),
                             verticalAlignment = Alignment.Top,
                         ) {
                             ToggleArrow(open, null)
@@ -466,13 +481,24 @@ fun DocumentView(
                         }
                         if (open && b.body.isNotBlank()) {
                             Spacer(Modifier.size(6.dp))
-                            MarkdownText(b.body, { onToggleTask(-b.key, it) }, onLink, Modifier.padding(start = 32.dp), find = find)
+                            MarkdownText(b.body, { onToggleTask(-b.key, it) }, onLink, Modifier.padding(start = 32.dp), find = find, onPress = at(-b.key, b.body))
                         }
                     }
                 }
             }
         }
     }
+}
+
+/** The offset just past the end of source line [line] of [text]. */
+internal fun lineEnd(text: String, line: Int): Int {
+    var at = 0
+    repeat(line) {
+        val nl = text.indexOf('\n', at)
+        if (nl < 0) return text.length
+        at = nl + 1
+    }
+    return text.indexOf('\n', at).let { if (it < 0) text.length else it }
 }
 
 /** What the editor and the reader need to show and change toggles. */

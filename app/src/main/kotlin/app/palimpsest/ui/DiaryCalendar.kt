@@ -140,7 +140,7 @@ internal fun DiaryCalendar(
 }
 
 @Composable
-private fun MonthGrid(month: YearMonth, marked: Set<LocalDate>, chosen: LocalDate, onDay: (LocalDate) -> Unit, locale: Locale) {
+internal fun MonthGrid(month: YearMonth, marked: Set<LocalDate>, chosen: LocalDate, onDay: (LocalDate) -> Unit, locale: Locale) {
     val firstDay = WeekFields.of(locale).firstDayOfWeek
     val lead = (month.atDay(1).dayOfWeek.value - firstDay.value + 7) % 7
     val today = LocalDate.now()

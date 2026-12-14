@@ -269,13 +269,20 @@ private fun AttachmentTile(a: AttachmentInfo, playing: Boolean, loadThumb: suspe
 }
 
 /** A photo placed in the text (read mode); tap opens it full screen. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun EmbeddedPhoto(a: AttachmentInfo, load: suspend (String) -> Bitmap?, onOpen: () -> Unit, modifier: Modifier = Modifier) {
+fun EmbeddedPhoto(
+    a: AttachmentInfo,
+    load: suspend (String) -> Bitmap?,
+    onOpen: () -> Unit,
+    modifier: Modifier = Modifier,
+    onLongPress: (() -> Unit)? = null,
+) {
     val bitmap by produceState<Bitmap?>(null, a.attachmentId) { value = load(a.attachmentId) }
     val ratio = if (a.width > 0 && a.height > 0) a.width.toFloat() / a.height else 4f / 3f
     Box(
         modifier.aspectRatio(ratio.coerceIn(0.5f, 3f)).clip(RoundedCornerShape(14.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest).clickable(onClick = onOpen),
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest).combinedClickable(onClick = onOpen, onLongClick = onLongPress),
     ) {
         bitmap?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
     }

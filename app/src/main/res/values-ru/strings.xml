@@ -421,4 +421,53 @@
     <string name="slash_date">Сегодняшняя дата</string>
     <string name="toggle_hint">Заголовок</string>
     <string name="toggle_body_hint">Пусто. Пишите здесь</string>
+    <string name="unpin">Открепить</string>
+    <string name="hide_keyboard">Скрыть клавиатуру</string>
+    <string name="md_indent">Отступ вправо</string>
+    <string name="md_outdent">Отступ влево</string>
+    <string name="due_date">Срок</string>
+    <string name="due_today">Сегодня</string>
+    <string name="due_tomorrow">Завтра</string>
+    <string name="due_yesterday">Вчера</string>
+    <string name="due_remove">Убрать</string>
+    <string name="repeat">Повтор</string>
+    <string name="repeat_never">Не повторять</string>
+    <string name="repeat_every_day">Каждый день</string>
+    <string name="repeat_workdays">По будням (пн–пт)</string>
+    <string name="repeat_every_week">Каждую неделю</string>
+    <string name="repeat_every_month">Каждый месяц</string>
+    <string name="repeat_every_year">Каждый год</string>
+    <string name="repeat_custom">Свой вариант…</string>
+    <string name="repeat_every">Каждые</string>
+    <string name="unit_days">дни</string>
+    <string name="unit_weeks">недели</string>
+    <string name="unit_months">месяцы</string>
+    <string name="unit_years">годы</string>
+    <string name="next_due">«%1$s»: следующий раз %2$s</string>
+    <plurals name="repeat_days">
+        <item quantity="one">Каждый %d день</item>
+        <item quantity="few">Каждые %d дня</item>
+        <item quantity="many">Каждые %d дней</item>
+        <item quantity="other">Каждые %d дня</item>
+    </plurals>
+    <plurals name="repeat_weeks">
+        <item quantity="one">Каждую %d неделю</item>
+        <item quantity="few">Каждые %d недели</item>
+        <item quantity="many">Каждые %d недель</item>
+        <item quantity="other">Каждые %d недели</item>
+    </plurals>
+    <plurals name="repeat_months">
+        <item quantity="one">Каждый %d месяц</item>
+        <item quantity="few">Каждые %d месяца</item>
+        <item quantity="many">Каждые %d месяцев</item>
+        <item quantity="other">Каждые %d месяца</item>
+    </plurals>
+    <plurals name="repeat_years">
+        <item quantity="one">Каждый %d год</item>
+        <item quantity="few">Каждые %d года</item>
+        <item quantity="many">Каждые %d лет</item>
+        <item quantity="other">Каждые %d года</item>
+    </plurals>
+    <string name="repeat_tap_day">Нажмите на день, чтобы начать с него</string>
+    <string name="repeat_hint">Выберите, как часто задача возвращается. Когда её отмечаешь, она переезжает на следующий раз, а не закрывается.</string>
 </resources>

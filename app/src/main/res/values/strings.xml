@@ -402,4 +402,45 @@
     <string name="slash_date">Today\'s date</string>
     <string name="toggle_hint">Toggle</string>
     <string name="toggle_body_hint">Empty toggle. Type here</string>
+    <string name="unpin">Unpin</string>
+    <string name="hide_keyboard">Hide keyboard</string>
+    <string name="md_indent">Indent</string>
+    <string name="md_outdent">Outdent</string>
+    <string name="due_date">Due date</string>
+    <string name="due_today">Today</string>
+    <string name="due_tomorrow">Tomorrow</string>
+    <string name="due_yesterday">Yesterday</string>
+    <string name="due_remove">Remove</string>
+    <string name="repeat">Repeat</string>
+    <string name="repeat_never">Does not repeat</string>
+    <string name="repeat_every_day">Every day</string>
+    <string name="repeat_workdays">Every weekday (Mon–Fri)</string>
+    <string name="repeat_every_week">Every week</string>
+    <string name="repeat_every_month">Every month</string>
+    <string name="repeat_every_year">Every year</string>
+    <string name="repeat_custom">Custom…</string>
+    <string name="repeat_every">Every</string>
+    <string name="unit_days">days</string>
+    <string name="unit_weeks">weeks</string>
+    <string name="unit_months">months</string>
+    <string name="unit_years">years</string>
+    <string name="next_due">“%1$s” is next due %2$s</string>
+    <plurals name="repeat_days">
+        <item quantity="one">Every %d day</item>
+        <item quantity="other">Every %d days</item>
+    </plurals>
+    <plurals name="repeat_weeks">
+        <item quantity="one">Every %d week</item>
+        <item quantity="other">Every %d weeks</item>
+    </plurals>
+    <plurals name="repeat_months">
+        <item quantity="one">Every %d month</item>
+        <item quantity="other">Every %d months</item>
+    </plurals>
+    <plurals name="repeat_years">
+        <item quantity="one">Every %d year</item>
+        <item quantity="other">Every %d years</item>
+    </plurals>
+    <string name="repeat_tap_day">Tap a day to start from it</string>
+    <string name="repeat_hint">Pick how often it comes back. Ticked off, it moves to its next day instead of being done.</string>
 </resources>

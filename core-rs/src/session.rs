@@ -9,6 +9,7 @@ use crate::frame::{Assembler, Frame, Kind};
 use crate::heap::Heap;
 use crate::keys::{locator, BlockCipher, VaultKeys};
 use crate::op::{DeleteOp, Op, PutOp, RevokeOp};
+use crate::repeat::Repeat;
 use crate::state::State;
 use crate::tlv::Field;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -64,6 +65,10 @@ pub struct EntrySummary {
     pub trashed_ms: Option<i64>,
     pub attachments: Vec<AttachmentInfo>,
     pub tags: Vec<String>,
+    /// To-dos: due date, days since 1970-01-01.
+    pub due_date: Option<i32>,
+    /// To-dos: how it comes back once done.
+    pub repeat: Option<Repeat>,
     /// Only in search results: the body around a match the title and preview do not show.
     pub snippet: Option<Snippet>,
 }
@@ -213,6 +218,8 @@ pub struct EntryDetail {
     pub trashed_ms: Option<i64>,
     pub attachments: Vec<AttachmentInfo>,
     pub tags: Vec<String>,
+    pub due_date: Option<i32>,
+    pub repeat: Option<Repeat>,
     /// Body of a concurrent version, offered for merging (spec §7.1).
     pub conflict_body: Option<String>,
 }
@@ -292,6 +299,15 @@ fn folder_of(p: &PutOp) -> Option<Id> {
 
 fn trashed_ms(p: &PutOp) -> Option<u64> {
     attr(p, T_TRASHED).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes)
+}
+
+fn due_of(p: &PutOp) -> Option<u32> {
+    attr(p, T_DUE).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes)
+}
+
+/// The rule only counts with a due date to count from.
+fn repeat_of(p: &PutOp) -> Option<Repeat> {
+    due_of(p).and(attr(p, T_REPEAT)).and_then(Repeat::decode)
 }
 
 fn color_of(p: &PutOp) -> i32 {
@@ -1035,6 +1051,44 @@ impl Inner {
         self.set_attr_many(heap, cipher, &[entry_id], T_DONE, done.then(|| vec![1])).map(|_| ())
     }
 
+    /// Ticks a to-do off. One that repeats stays open and moves to its next date instead,
+    /// which is returned.
+    pub fn complete(&mut self, heap: &Heap, cipher: &BlockCipher, entry_id: Id, today: u32) -> Result<Option<u32>> {
+        let p = self.put_head(&entry_id).cloned().ok_or_else(|| CoreError::Invalid("no such entry".into()))?;
+        let (Some(due), Some(rule)) = (due_of(&p), repeat_of(&p)) else {
+            self.set_done(heap, cipher, entry_id, true)?;
+            return Ok(None);
+        };
+        let next = rule.next(due, today);
+        let unknown = with_attr(&with_attr(&p.unknown, T_DONE, None), T_DUE, Some(next.to_le_bytes().to_vec()));
+        let op = self.revision(entry_id, Some(&p), p.entry_type, p.title.clone(), p.body.clone(), unknown);
+        self.commit(heap, cipher, op)?;
+        Ok(Some(next))
+    }
+
+    /// Sets or clears how a to-do repeats. A rule without a due date starts on its first day
+    /// from `today`; the rule keeps the due date's weekday or day of the month when it names none.
+    pub fn set_repeat(&mut self, heap: &Heap, cipher: &BlockCipher, entry_id: Id, rule: Option<Repeat>, today: u32) -> Result<()> {
+        let p = self.put_head(&entry_id).cloned().ok_or_else(|| CoreError::Invalid("no such entry".into()))?;
+        let mut unknown = p.unknown.clone();
+        match rule {
+            None => unknown = with_attr(&unknown, T_REPEAT, None),
+            Some(rule) => {
+                if !(1..=crate::repeat::MAX_EVERY).contains(&rule.every) {
+                    return Err(CoreError::Invalid(format!("every {}", rule.every)));
+                }
+                let due = due_of(&p).unwrap_or_else(|| rule.first(today));
+                unknown = with_attr(&unknown, T_DUE, Some(due.to_le_bytes().to_vec()));
+                unknown = with_attr(&unknown, T_REPEAT, Some(rule.anchored(due).encode()));
+            }
+        }
+        if unknown.iter().map(|f| (f.tag, &f.value)).eq(p.unknown.iter().map(|f| (f.tag, &f.value))) {
+            return Ok(());
+        }
+        let op = self.revision(entry_id, Some(&p), p.entry_type, p.title.clone(), p.body.clone(), unknown);
+        self.commit(heap, cipher, op)
+    }
+
     /// The next revision of `id`, not yet committed. Batch callers collect several.
     fn revision(&mut self, id: Id, prev: Option<&PutOp>, entry_type: u8, title: String, body: String, unknown: Vec<Field>) -> Op {
         let entry_type = prev.map(|p| p.entry_type).unwrap_or(entry_type);
@@ -1484,6 +1538,8 @@ impl Inner {
             trashed_ms: trashed_ms(p).map(|t| t as i64),
             attachments: infos(p),
             tags: p.tags.clone(),
+            due_date: due_of(p).map(|d| d as i32),
+            repeat: repeat_of(p),
             snippet: None,
         }
     }
@@ -1717,9 +1773,15 @@ impl Inner {
             trashed_ms: trashed_ms(p).map(|t| t as i64),
             attachments: infos(p),
             tags: p.tags.clone(),
+            due_date: due_of(p).map(|d| d as i32),
+            repeat: repeat_of(p),
             conflict_body,
         })
     }
+}
+
+fn day_arg(d: i32) -> Result<u32> {
+    u32::try_from(d).map_err(|_| CoreError::Invalid(format!("day {d}")))
 }
 
 fn id_arg(s: &str) -> Result<Id> {
@@ -1991,6 +2053,33 @@ impl Session {
         let id = id_arg(&entry_id)?;
         let heap = guard(&self.shared.heap)?;
         guard(&self.inner)?.set_done(&heap, &self.shared.cipher, id, done)
+    }
+
+    /// Ticks a to-do off (`today`: days since 1970-01-01 on the phone). A repeating one stays
+    /// open with its next due date, which is returned.
+    pub fn complete(&self, entry_id: String, today: i32) -> Result<Option<i32>> {
+        let id = id_arg(&entry_id)?;
+        let today = day_arg(today)?;
+        let heap = guard(&self.shared.heap)?;
+        Ok(guard(&self.inner)?.complete(&heap, &self.shared.cipher, id, today)?.map(|d| d as i32))
+    }
+
+    /// Due dates, or none; clearing one also stops the to-do repeating.
+    pub fn set_due(&self, entry_ids: Vec<String>, day: Option<i32>) -> Result<u32> {
+        let value = day.map(day_arg).transpose()?.map(|d| d.to_le_bytes().to_vec());
+        let cleared = value.is_none();
+        let n = self.set_attr(entry_ids.clone(), T_DUE, value)?;
+        if cleared {
+            self.set_attr(entry_ids, T_REPEAT, None)?;
+        }
+        Ok(n)
+    }
+
+    pub fn set_repeat(&self, entry_id: String, repeat: Option<Repeat>, today: i32) -> Result<()> {
+        let id = id_arg(&entry_id)?;
+        let today = day_arg(today)?;
+        let heap = guard(&self.shared.heap)?;
+        guard(&self.inner)?.set_repeat(&heap, &self.shared.cipher, id, repeat, today)
     }
 
     pub fn delete(&self, entry_id: String) -> Result<()> {
