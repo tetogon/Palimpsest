@@ -266,6 +266,8 @@ tag u8 ‖ len (LEB128, ≤ 4 bytes, ≤ 2²⁰) ‖ value[len]
 | 0x13 | `pinned` | u8 = 1 | PUT |
 | 0x14 | `trashed` | u64, unix ms when moved to the trash. After 30 days the entry is deleted (DELETE) at unlock | PUT |
 | 0x15 | `order` | u32 LE, a folder's place among the folders with the same parent; absent = after the ordered ones, by name | PUT of a folder |
+| 0x16 | `due` | u32 LE, days since 1970-01-01 | PUT of a to-do |
+| 0x17 | `repeat` | 5 bytes: unit u8 (1 day, 2 week, 3 month, 4 year) ‖ every u16 LE 1..=999 ‖ weekdays u8 (bit 0 Monday … bit 6 Sunday; weeks only, 0 = the due date's) ‖ day u8 1..=31 (months and years: the day of the month, clamped to the month's length; 0 = the due date's). Ignored without `due` | PUT of a to-do |
 | 0x40–0x7F | settings (§10) | | settings PUT |
 
 Folders form a tree through `folder`. A parent that does not exist (deleted, or not yet
@@ -274,6 +276,10 @@ before they sync; such a loop is cut at the folder with the smallest `entry_id`,
 the top level, so every device shows the same tree. A note in a subfolder is also shown in
 every folder above it. Deleting a folder moves its notes and subfolders to its parent.
 Versions before 0.5.0 ignore `folder` on folders and show them all at the top level.
+
+A repeating to-do is never stored as done: ticking it off moves `due` to the first day the
+rule falls on that is after both the old `due` and the device's local today, so missed days
+are skipped rather than piled up. Weeks are counted from Monday.
 
 Unknown tags MUST be kept as they are when an entry is rewritten (forward compatibility).
 A repeated non-repeatable tag, a `len` beyond the buffer or invalid UTF-8 mean the whole

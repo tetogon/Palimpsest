@@ -40,6 +40,10 @@ anyone holding the file:
 **Writing**
 - Three sections: notes in a grid, a diary (timeline or month calendar with "on this day"),
   and to-dos. Swipe between them.
+- To-dos can have a due date and repeat every day, on weekdays, every N weeks on chosen days,
+  monthly or yearly. Ticking one off moves it to its next date; overdue ones come first.
+- Lines and list items indent like an outliner: the bar's indent buttons, or Tab and
+  Shift+Tab on a hardware keyboard.
 - Markdown editor with live styling. Markers like `**` and `#` hide except on the line
   you are editing. Formatting bar, alignment, and one undo history for the whole entry.
 - Type `/` (or tap + in the bar) for a menu of everything that can be inserted: headings,
