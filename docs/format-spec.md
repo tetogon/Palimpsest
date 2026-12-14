@@ -275,7 +275,7 @@ merged in) puts the folder at the top level. Two devices can move two folders in
 before they sync; such a loop is cut at the folder with the smallest `entry_id`, which goes to
 the top level, so every device shows the same tree. A note in a subfolder is also shown in
 every folder above it. Deleting a folder moves its notes and subfolders to its parent.
-Versions before 0.5.0 ignore `folder` on folders and show them all at the top level.
+Versions before 0.4.1 ignore `folder` on folders and show them all at the top level.
 
 A repeating to-do is never stored as done: ticking it off moves `due` to the first day the
 rule falls on that is after both the old `due` and the device's local today, so missed days

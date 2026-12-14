@@ -1,0 +1,5 @@
+Recurring to-dos: a due date and a repeat rule (daily, weekdays, every N weeks on chosen days, monthly, yearly), with a calendar of the coming dates. Ticked off, a to-do moves to its next date.
+Indent lines and list items like an outliner, also with Tab and Shift+Tab.
+Drag notes and folders onto folders; create a folder while moving.
+Tidier menus in the editor and when selecting.
+The keyboard hides when you leave; a long press in reading mode edits there.
