@@ -19,6 +19,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// than one commit writes, at a cost of one small read each.
 const TAIL_CHECK: u32 = 64;
 
+#[cfg(test)]
+thread_local! {
+    static CACHE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: every write of the nonce cache on this thread fails while `on`.
+#[cfg(test)]
+pub(crate) fn fail_cache_writes(on: bool) {
+    CACHE_FAULT.with(|f| f.set(on));
+}
+
+fn cache_fault() -> io::Result<()> {
+    #[cfg(test)]
+    if CACHE_FAULT.with(|f| f.get()) {
+        return Err(io::Error::other("cache write fault (test)"));
+    }
+    Ok(())
+}
+
 pub struct Heap {
     path: PathBuf,
     cache: PathBuf,
@@ -83,8 +102,7 @@ impl Heap {
                 return Ok(bytes.chunks_exact(NONCE_LEN).map(|c| c.try_into().unwrap()).collect());
             }
         }
-        self.rebuild_cache(n)?;
-        let bytes = fs::read(&self.cache)?;
+        let bytes = self.rebuild_cache(n)?;
         Ok(bytes.chunks_exact(NONCE_LEN).map(|c| c.try_into().unwrap()).collect())
     }
 
@@ -122,23 +140,55 @@ impl Heap {
         Ok(())
     }
 
-    /// Appends and fsyncs; returns the index of the first appended block.
+    /// Appends and fsyncs; returns the index of the first appended block. An error leaves
+    /// the file as it was; once the blocks are on disk the append has succeeded, whatever
+    /// happens to the cache.
     pub fn append(&self, blocks: &[Vec<u8>]) -> io::Result<u32> {
-        let base = self.block_count()?;
-        let cache_was_valid = self.cache_valid(base);
-        let mut f = OpenOptions::new().append(true).open(&self.path)?;
-        for b in blocks {
-            assert_eq!(b.len(), BLOCK_SIZE);
-            f.write_all(b)?;
+        let mut f = OpenOptions::new().write(true).open(&self.path)?;
+        let len = f.metadata()?.len();
+        let whole = len - len % BLOCK_SIZE as u64;
+        if whole != len {
+            // A torn block left by an append that failed earlier in this session: the new
+            // blocks start where it began, or every one of them would sit off the block grid.
+            f.set_len(whole)?;
         }
-        f.sync_all()?;
-        if cache_was_valid {
-            let mut c = OpenOptions::new().append(true).open(&self.cache)?;
+        let base = (whole / BLOCK_SIZE as u64).saturating_sub(1) as u32;
+        let cache_was_valid = self.cache_valid(base);
+        let written = (|| {
+            f.seek(SeekFrom::Start(whole))?;
             for b in blocks {
-                c.write_all(&b[..NONCE_LEN])?;
+                assert_eq!(b.len(), BLOCK_SIZE);
+                f.write_all(b)?;
             }
+            f.sync_all()
+        })();
+        if let Err(e) = written {
+            // Nothing of a failed append stays: blocks the caller never recorded would turn
+            // up at the next unlock (a save reported as failed, then made twice).
+            let _ = f.set_len(whole).and_then(|_| f.sync_all());
+            return Err(e);
+        }
+        if cache_was_valid && self.append_cache(blocks).is_err() {
+            self.drop_cache();
         }
         Ok(base)
+    }
+
+    fn append_cache(&self, blocks: &[Vec<u8>]) -> io::Result<()> {
+        cache_fault()?;
+        let mut c = OpenOptions::new().append(true).open(&self.cache)?;
+        for b in blocks {
+            c.write_all(&b[..NONCE_LEN])?;
+        }
+        Ok(())
+    }
+
+    /// The cache is only derived from the heap: when it cannot be written it goes, and the
+    /// next unlock rebuilds it. A cache cut short by a failed write has the wrong length and
+    /// is never trusted, even if this removal fails too.
+    fn drop_cache(&self) {
+        let _ = fs::remove_file(&self.cache);
+        let _ = fs::remove_file(sibling(&self.cache, ".tmp"));
     }
 
     /// In-place overwrite, used only for purge and shredding (spec §8.2, §10).
@@ -152,8 +202,11 @@ impl Heap {
         // touched and comes back whole, synced, after: a crash in between leaves no cache
         // (rebuilt from the heap), never a stale one.
         let mut cache = if self.cache_valid(n) { Some(fs::read(&self.cache)?) } else { None };
-        if fs::remove_file(&self.cache).is_ok() {
-            self.sync_dir()?;
+        match fs::remove_file(&self.cache) {
+            Ok(()) => self.sync_dir()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // A cache that cannot go would stay stale: the heap is not touched.
+            Err(e) => return Err(e),
         }
         let mut f = OpenOptions::new().write(true).open(&self.path)?;
         for (i, b) in writes {
@@ -167,7 +220,9 @@ impl Heap {
                 let at = *i as usize * NONCE_LEN;
                 c[at..at + NONCE_LEN].copy_from_slice(&b[..NONCE_LEN]);
             }
-            self.write_cache(c)?;
+            if self.write_cache(c).is_err() {
+                self.drop_cache();
+            }
         }
         Ok(())
     }
@@ -179,7 +234,7 @@ impl Heap {
         let tmp = sibling(&self.path, ".tmp");
         let mut mapping = Vec::with_capacity(n as usize);
         let mut nonces = Vec::with_capacity(n as usize * NONCE_LEN);
-        {
+        let copied = (|| -> io::Result<()> {
             let mut src = BufReader::with_capacity(1 << 16, File::open(&self.path)?);
             let mut dst = BufWriter::with_capacity(1 << 16, File::create(&tmp)?);
             let mut block = vec![0u8; BLOCK_SIZE];
@@ -197,11 +252,22 @@ impl Heap {
                     next += 1;
                 }
             }
-            dst.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            dst.into_inner().map_err(|e| e.into_error())?.sync_all()
+        })();
+        if let Err(e) = copied {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
-        let _ = fs::remove_file(&self.cache);
-        fs::rename(&tmp, &self.path)?;
-        self.write_cache(&nonces)?;
+        self.drop_cache();
+        if let Err(e) = fs::rename(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        // The file is the compacted one now: the caller must get the mapping and move its
+        // indices, whatever happens to the cache, which the next unlock rebuilds.
+        if self.write_cache(&nonces).is_err() {
+            self.drop_cache();
+        }
         Ok(mapping)
     }
 
@@ -229,7 +295,8 @@ impl Heap {
         fs::metadata(&self.cache).map(|m| m.len() == n as u64 * NONCE_LEN as u64).unwrap_or(false)
     }
 
-    fn rebuild_cache(&self, n: u32) -> io::Result<()> {
+    /// The heap's nonces, read from the heap and saved as the cache if it can be.
+    fn rebuild_cache(&self, n: u32) -> io::Result<Vec<u8>> {
         let mut src = BufReader::with_capacity(1 << 16, File::open(&self.path)?);
         let mut out = Vec::with_capacity(n as usize * NONCE_LEN);
         let mut block = vec![0u8; BLOCK_SIZE];
@@ -238,7 +305,10 @@ impl Heap {
             src.read_exact(&mut block)?;
             out.extend_from_slice(&block[..NONCE_LEN]);
         }
-        self.write_cache(&out)
+        if self.write_cache(&out).is_err() {
+            self.drop_cache();
+        }
+        Ok(out)
     }
 
     /// Makes a removal or rename in the heap's folder durable before what follows.
@@ -252,6 +322,7 @@ impl Heap {
 
     /// Replaces the cache atomically, its bytes on disk before the rename.
     fn write_cache(&self, bytes: &[u8]) -> io::Result<()> {
+        cache_fault()?;
         let tmp = sibling(&self.cache, ".tmp");
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -350,6 +421,44 @@ mod tests {
         assert_eq!(h.block_count().unwrap(), 3);
         assert_eq!(h.read_block(2).unwrap(), b[4]);
         assert_eq!(h.read_nonces().unwrap(), scanned(&h));
+    }
+
+    #[test]
+    fn an_append_after_a_torn_block_stays_on_the_block_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        let h = Heap::new(&path);
+        h.create(&random_bytes(BLOCK_SIZE)).unwrap();
+        h.append(&blocks(2)).unwrap();
+        h.read_nonces().unwrap();
+        // An append that failed halfway, in the same session (no reopen, no repair_tail).
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(&[7; 1000]).unwrap();
+        let b = blocks(3);
+        assert_eq!(h.append(&b).unwrap(), 2);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 6 * BLOCK_SIZE as u64);
+        for (k, block) in b.iter().enumerate() {
+            assert_eq!(&h.read_block(2 + k as u32).unwrap(), block);
+        }
+        assert_eq!(h.read_nonces().unwrap(), scanned(&h));
+    }
+
+    #[test]
+    fn a_cache_that_cannot_be_written_fails_no_heap_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("data.bin.nonces");
+        let h = Heap::new(dir.path().join("data.bin"));
+        h.create(&random_bytes(BLOCK_SIZE)).unwrap();
+        h.append(&blocks(6)).unwrap();
+        h.read_nonces().unwrap();
+        fail_cache_writes(true);
+        assert_eq!(h.append(&blocks(2)).unwrap(), 6);
+        h.overwrite(&[(1, random_bytes(BLOCK_SIZE))]).unwrap();
+        assert_eq!(h.compact(&[0, 3].into()).unwrap(), vec![None, Some(0), Some(1), None, Some(2), Some(3), Some(4), Some(5)]);
+        assert_eq!(h.read_nonces().unwrap(), scanned(&h), "read from the heap");
+        fail_cache_writes(false);
+        assert!(!cache.exists());
+        assert_eq!(h.read_nonces().unwrap(), scanned(&h));
+        assert!(cache.exists(), "rebuilt");
     }
 
     #[test]
