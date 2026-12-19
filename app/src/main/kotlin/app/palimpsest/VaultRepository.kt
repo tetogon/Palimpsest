@@ -25,11 +25,17 @@ import java.io.OutputStream
 /** The sync document is a copy of another container, or not a container at all ([bytes] long). */
 class SyncFileProblem(val otherContainer: Boolean, val bytes: Long) : Exception()
 
+/** The sync document kept changing under every attempt: another phone is writing it. */
+class SyncFileChanging : Exception()
+
 class VaultRepository(private val file: File, private val transfers: File) {
     companion object {
         /** Blocks a merge or a sync takes in without asking: 50 MiB. */
         val MERGE_LIMIT = 12_800u
         private const val BLOCK_SIZE = 4096L
+        private const val SYNC_ATTEMPTS = 3
+        /** Sealed drafts kept at most; see [keepSealed]. */
+        private const val MAX_SEALED = 8
     }
 
     @Volatile
@@ -116,15 +122,42 @@ class VaultRepository(private val file: File, private val transfers: File) {
         onLocked?.invoke()
     }
 
+    /**
+     * Drafts that could not be saved when their vault locked, each sealed under its own vault's
+     * key (Session.sealDraft), oldest first: only in memory (a file would tell that a vault
+     * exists), so they last until the process ends. Read back at the next unlock of the vault
+     * that sealed them; one vault cannot tell another's apart from noise.
+     */
+    private val sealed = ArrayList<ByteArray>()
+
+    fun keepSealed(draft: ByteArray) = synchronized(sealed) {
+        sealed.add(draft)
+        while (sealed.size > MAX_SEALED) sealed.removeAt(0)
+    }
+
+    fun sealedDrafts(): List<ByteArray> = synchronized(sealed) { sealed.toList() }
+
+    fun dropSealed(draft: ByteArray) = synchronized(sealed) { sealed.removeAll { it === draft } }
+
+    /**
+     * Locks whatever happens: a lock is a promise (timer, screen off). A save that fails in
+     * [beforeLock] does not keep the vault open ([beforeLock] seals what it could not save), and
+     * an end-of-session write that fails (a full disk) does not stop the rest: the core has
+     * wiped the keys by then either way, and the app forgets the session and its files.
+     */
     fun lock() {
         val s = _session.value ?: return
         runCatching { beforeLock?.invoke(s) }
-        s.lock()
-        AttachmentProvider.clear()
-        _session.value = null
-        s.close() // frees the native object; keys were already wiped by lock()
-        onLocked?.invoke()
-        afterLock?.invoke()
+        try {
+            s.lock()
+        } catch (_: Exception) {
+        } finally {
+            runCatching { AttachmentProvider.clear() }
+            _session.value = null
+            runCatching { s.close() } // frees the native object; keys were already wiped by lock()
+            runCatching { onLocked?.invoke() }
+            runCatching { afterLock?.invoke() }
+        }
     }
 
     // ---- Backup and transfer (spec §11.7) --------------------------------------------------
@@ -186,7 +219,16 @@ class VaultRepository(private val file: File, private val transfers: File) {
         }
     }
 
-    private fun mergeFile(copy: File, limit: UInt): MergeResult {
+    /** Held while blocks from another copy come in; see [exclusive]. */
+    private val mergeLock = Any()
+
+    /**
+     * Runs [block] with no merge coming in meanwhile: an editor checks that its entry is as it
+     * left it, then saves on top of that, with nothing in between.
+     */
+    fun <T> exclusive(block: () -> T): T = synchronized(mergeLock, block)
+
+    private fun mergeFile(copy: File, limit: UInt): MergeResult = synchronized(mergeLock) {
         val result = container.mergeFrom(copy.absolutePath, limit)
         if (result is MergeResult.Merged && result.blocks > 0u) {
             // Attachments erased here but referred to again come in with a second pass.
@@ -205,8 +247,9 @@ class VaultRepository(private val file: File, private val transfers: File) {
      * Two-way sync with a document in a cloud drive (or a Syncthing folder), reached through the
      * system file picker: its blocks are merged in, then what it lacks is written into it in
      * place through [openRw] (blocks erased here since, new blocks at its end: see the core's
-     * syncPatch). A provider that gives no seekable file, a torn document, or one that changed
-     * meanwhile gets the whole container through [write] instead. An empty document just
+     * syncPatch). A provider that gives no seekable file, or a torn document, gets the whole
+     * container through [write] instead. A document another phone wrote meanwhile is read and
+     * merged again, never overwritten unread. An empty document just
      * receives the container. Nothing is written when the document already holds the same
      * blocks: every upload is one more copy for the provider.
      * Needs no open vault. Past [limit] blocks nothing is merged or written.
@@ -218,11 +261,35 @@ class VaultRepository(private val file: File, private val transfers: File) {
         limit: UInt = MERGE_LIMIT,
         fresh: Boolean = false,
     ): MergeResult = synchronized(syncLock) {
+        // Another phone writing the document between our read and our write: read it again.
+        var blocks = 0u
+        repeat(SYNC_ATTEMPTS) { attempt ->
+            val (result, finished) = syncOnce(open, write, openRw, limit, fresh && attempt == 0)
+            if (result !is MergeResult.Merged) return result
+            blocks += result.blocks
+            if (finished) return MergeResult.Merged(blocks)
+        }
+        throw SyncFileChanging()
+    }
+
+    /**
+     * One pass of [syncWith]: what was merged in, and false when the document changed meanwhile
+     * and nothing was written to it.
+     */
+    private fun syncOnce(
+        open: () -> InputStream?,
+        write: () -> OutputStream?,
+        openRw: () -> ParcelFileDescriptor?,
+        limit: UInt,
+        fresh: Boolean,
+    ): Pair<MergeResult, Boolean> {
         val dir = scratch()
         try {
             val remote = File(dir, "remote.bin")
             // A document just created through the picker is empty by definition: not read at all.
-            if (!fresh) (open() ?: error("cannot read the sync file")).use { input -> remote.outputStream().use { input.copyTo(it) } }
+            val seen = if (fresh) null else (open() ?: error("cannot read the sync file")).use { input ->
+                remote.outputStream().use { digestOf(input, it) }
+            }
             val remoteLen = remote.length()
             val result = if (remote.length() > 0) {
                 try {
@@ -233,42 +300,84 @@ class VaultRepository(private val file: File, private val transfers: File) {
             } else {
                 MergeResult.Merged(0u)
             }
-            if (result is MergeResult.TooLarge) return result
+            if (result is MergeResult.TooLarge) return result to true
             // Measured before the merge, which drops a torn tail from the downloaded copy only.
             val whole = remoteLen > 0 && remoteLen % BLOCK_SIZE == 0L
             val patchFile = File(dir, "patch.bin")
             val patch = if (whole) runCatching { container.syncPatch(remote.absolutePath, patchFile.absolutePath) }.getOrNull() else null
             val done = when {
-                patch == null -> false
-                patch.overwrites == 0u && patch.appends == 0u -> true
-                else -> applyPatch(openRw, patchFile, remoteLen)
+                patch == null -> Patched.NO
+                patch.overwrites == 0u && patch.appends == 0u -> Patched.YES
+                else -> applyPatch(openRw, patchFile, remoteLen, seen)
             }
-            if (!done) {
+            if (done == Patched.CHANGED) return result to false
+            if (done == Patched.NO) {
                 val local = File(dir, "local.bin")
                 container.backupTo(local.absolutePath)
                 if (!sameContent(local, remote)) {
+                    // Whole-file write: only if the document is still what was merged in, so a
+                    // copy another phone wrote meanwhile is not replaced unread.
+                    if (seen != null && !seen.contentEquals(open()?.use { digestOf(it, null) })) return result to false
                     (write() ?: error("cannot write the sync file")).use { out -> local.inputStream().use { it.copyTo(out) } }
                 }
             }
-            result
+            return result to true
         } finally {
             dir.deleteRecursively()
         }
     }
 
+    private enum class Patched { YES, NO, CHANGED }
+
+    /** SHA-256 of the whole of [channel], read at positions (its own position stays). */
+    private fun digestAt(channel: java.nio.channels.FileChannel): ByteArray {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val buf = java.nio.ByteBuffer.allocate(1 shl 16)
+        var pos = 0L
+        while (true) {
+            buf.clear()
+            val n = channel.read(buf, pos)
+            if (n < 0) break
+            buf.flip()
+            md.update(buf)
+            pos += n
+        }
+        return md.digest()
+    }
+
+    /**
+     * SHA-256 of all of [input], copied on into [copy] if given: tells whether the document is
+     * still the one read before (the merge may cut a torn tail off the downloaded copy itself).
+     */
+    private fun digestOf(input: InputStream, copy: OutputStream?): ByteArray {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(1 shl 16)
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            md.update(buf, 0, n)
+            copy?.write(buf, 0, n)
+        }
+        return md.digest()
+    }
+
     /**
      * Writes the records of [patch] (a u64 little-endian offset, then a 4096-byte block) into
-     * the document at their offsets. False, to write the whole container instead, when the
-     * provider gives no seekable file or the document is no longer [expectedLen] bytes long.
-     * Overwrites come before appends: cut short, the document holds old blocks or a torn tail,
-     * both of which the next sync handles.
+     * the document at their offsets. [Patched.NO], to write the whole container instead, when
+     * the provider gives no seekable file; [Patched.CHANGED], to start over, when the document
+     * is no longer [expectedLen] bytes long or no longer hashes to [seen] (another phone wrote
+     * it meanwhile, maybe a whole other copy of the same length). Checked through the same
+     * descriptor the records then go through. Overwrites come
+     * before appends: cut short, the document holds old blocks or a torn tail, both of which the
+     * next sync handles.
      */
-    private fun applyPatch(openRw: () -> ParcelFileDescriptor?, patch: File, expectedLen: Long): Boolean = try {
+    private fun applyPatch(openRw: () -> ParcelFileDescriptor?, patch: File, expectedLen: Long, seen: ByteArray?): Patched = try {
         val pfd = openRw()
         pfd?.use { fd ->
-            // Not closed on its own: the descriptor belongs to `fd`.
+            // Not closed on their own: the descriptor belongs to `fd`.
             val channel = FileOutputStream(fd.fileDescriptor).channel
-            if (channel.size() != expectedLen) return@use false
+            if (channel.size() != expectedLen) return@use Patched.CHANGED
+            if (seen != null && !seen.contentEquals(digestAt(java.io.FileInputStream(fd.fileDescriptor).channel))) return@use Patched.CHANGED
             val record = ByteArray(8 + BLOCK_SIZE.toInt())
             check(patch.length() % record.size == 0L) { "torn patch" }
             java.io.DataInputStream(patch.inputStream().buffered(1 shl 16)).use { input ->
@@ -282,10 +391,10 @@ class VaultRepository(private val file: File, private val transfers: File) {
                 }
             }
             runCatching { fd.fileDescriptor.sync() }
-            true
-        } ?: false
+            Patched.YES
+        } ?: Patched.NO
     } catch (e: Exception) {
-        false
+        Patched.NO
     }
 
     private fun sameContent(a: File, b: File): Boolean {

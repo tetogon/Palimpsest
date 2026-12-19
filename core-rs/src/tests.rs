@@ -5,7 +5,7 @@ use crate::crypto::Key;
 use crate::format::*;
 use crate::heap::Heap;
 use crate::keys::{locator, PasswordKeys};
-use crate::session::{EntryKind, NoteLink, Session};
+use crate::session::{EntryDetail, EntryKind, NoteLink, Session};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -840,6 +840,63 @@ fn revoked_password_stays_revoked_when_its_block_comes_back() {
 }
 
 #[test]
+fn a_backup_with_a_revoked_keywrap_does_not_pass_for_that_password() {
+    let f = Fixture::new();
+    let c = f.open();
+    two_vaults(&c);
+    let old: Vec<Vec<u8>> = {
+        let salt = Heap::new(&f.path).read_salt().unwrap();
+        let pk = PasswordKeys::of("R", &salt).unwrap();
+        blocks_of(&f.path).into_iter().filter(|b| locator::matches(&pk.loc, &b[..NONCE_LEN])).collect()
+    };
+    let s = unlock(&c, "R").unwrap();
+    assert_eq!(c.change_password(s.clone(), "R".into(), None, "R2".into(), None).unwrap(), ChangePasswordResult::Changed);
+    s.lock().unwrap();
+    drop(c);
+    // A copy of the file with the old KEYWRAP back in it, never unlocked since.
+    Heap::new(&f.path).append(&old).unwrap();
+    let backup = f.path.with_extension("bak");
+    fs::copy(&f.path, &backup).unwrap();
+    let backup = backup.to_string_lossy().into_owned();
+    assert!(!crate::container::backup_opens(backup.clone(), "R".into(), None).unwrap());
+    assert!(crate::container::backup_opens(backup.clone(), "R2".into(), None).unwrap());
+    assert!(crate::container::backup_opens(backup, "D".into(), None).unwrap());
+}
+
+#[test]
+fn a_write_past_the_limit_is_an_error_and_the_session_goes_on() {
+    let f = Fixture::new();
+    let c = f.open();
+    let s = create(&c, "pw");
+    let huge = "x".repeat(2 * 1024 * 1024);
+    match s.save(None, EntryKind::Note, None, "big".into(), huge) {
+        Err(crate::container::CoreError::TooLarge(n)) => assert!(n >= 1024 * 1024, "{n}"),
+        other => panic!("{other:?}"),
+    }
+    // Under the field limit, over the operation's 256 frames.
+    let over = "y".repeat(256 * FRAME_CAP);
+    assert!(over.len() <= crate::tlv::MAX_LEN);
+    assert!(matches!(s.save(None, EntryKind::Note, None, "big".into(), over), Err(crate::container::CoreError::TooLarge(_))));
+    let id = s.save(None, EntryKind::Note, None, "small".into(), "fine".into()).unwrap();
+    assert_eq!(s.entry(id).unwrap().unwrap().title, "small");
+}
+
+#[test]
+fn a_sealed_draft_opens_only_in_its_own_vault() {
+    let f = Fixture::new();
+    let c = f.open();
+    two_vaults(&c);
+    let r = unlock(&c, "R").unwrap();
+    let sealed = r.seal_draft(b"unsaved words".to_vec()).unwrap();
+    r.lock().unwrap();
+    let d = unlock(&c, "D").unwrap();
+    assert_eq!(d.open_draft(sealed.clone()).unwrap(), None);
+    d.lock().unwrap();
+    let r = unlock(&c, "R").unwrap();
+    assert_eq!(r.open_draft(sealed).unwrap().as_deref(), Some(&b"unsaved words"[..]));
+}
+
+#[test]
 fn imported_attachments_get_seeds_from_their_content() {
     let f = Fixture::new();
     let c = f.open();
@@ -1179,6 +1236,52 @@ fn an_edit_resolves_a_conflict_for_good() {
     c.merge_from(pb, u32::MAX).unwrap().blocks();
     let state = snapshot(&c, "pw");
     assert_eq!((state[0].2.as_str(), state[0].3.as_deref()), ("here and there", None));
+}
+
+/// Two phones edit one note apart; after the merge, `write` is the next write here.
+fn conflict_then(write: impl Fn(&Session, &str)) -> EntryDetail {
+    let f = Fixture::new();
+    let c = f.open();
+    let s = create(&c, "pw");
+    let id = s.save(None, EntryKind::Note, None, "n".into(), "base".into()).unwrap();
+    s.lock().unwrap();
+    let (pb, b) = device(&f, "b.bin");
+    let sb = unlock(&b, "pw").unwrap();
+    sb.save(Some(id.clone()), EntryKind::Note, None, "n".into(), "from b".into()).unwrap();
+    sb.lock().unwrap();
+    let s = unlock(&c, "pw").unwrap();
+    s.save(Some(id.clone()), EntryKind::Note, None, "n".into(), "from here".into()).unwrap();
+    s.lock().unwrap();
+    c.merge_from(pb, u32::MAX).unwrap().blocks();
+    let s = unlock(&c, "pw").unwrap();
+    write(&s, &id);
+    let e = s.entry(id).unwrap().unwrap();
+    assert_eq!(e.conflict_body, None, "the write settles the conflict");
+    e
+}
+
+#[test]
+fn a_pin_keeps_the_text_of_both_versions() {
+    let e = conflict_then(|s, id| {
+        s.set_pinned(vec![id.to_string()], true).unwrap();
+    });
+    assert!(e.body.contains("from here") && e.body.contains("from b"), "{}", e.body);
+}
+
+#[test]
+fn an_edit_that_ignores_the_other_version_keeps_it_below() {
+    let e = conflict_then(|s, id| {
+        s.save(Some(id.to_string()), EntryKind::Note, None, "n".into(), "from here, more".into()).unwrap();
+    });
+    assert_eq!(e.body, "from here, more\n\n———\n\nfrom b");
+}
+
+#[test]
+fn an_edit_that_took_the_other_version_in_adds_nothing() {
+    let e = conflict_then(|s, id| {
+        s.save(Some(id.to_string()), EntryKind::Note, None, "n".into(), "from here\n\n———\n\nfrom b".into()).unwrap();
+    });
+    assert_eq!(e.body, "from here\n\n———\n\nfrom b");
 }
 
 /// Base: photo P, tag "a". Phone b adds photo Q and tag "b" and drops "a"; this phone removes
@@ -1699,4 +1802,220 @@ fn a_repeating_to_do_moves_to_its_next_date_when_ticked() {
     assert_eq!(s.complete(id.clone(), mon).unwrap(), None);
     assert!(s.set_due(vec![id.clone()], Some(-1)).is_err());
     assert!(s.set_repeat(id, Some(Repeat { unit: RepeatUnit::Day, every: 0, weekdays: 0, day: 0 }), mon).is_err());
+}
+
+#[test]
+fn a_torn_block_from_a_failed_write_does_not_take_later_saves_with_it() {
+    let f = Fixture::new();
+    let c = f.open();
+    let s = create(&c, "pw");
+    let id = s.save(None, EntryKind::Note, None, "old".into(), "first".into()).unwrap();
+    // An append that died halfway in this session: no reopen, so no repair at open.
+    let mut bytes = fs::read(&f.path).unwrap();
+    bytes.extend_from_slice(&[0; 1500]);
+    fs::write(&f.path, bytes).unwrap();
+    let new = s.save(None, EntryKind::Note, None, "new".into(), "made after".into()).unwrap();
+    s.save(Some(id.clone()), EntryKind::Note, None, "old".into(), "edited after".into()).unwrap();
+    s.lock().unwrap();
+    assert_eq!(f.len() % BLOCK_SIZE as u64, 0);
+
+    let s = unlock(&f.open(), "pw").unwrap();
+    assert_eq!(s.entry(id).unwrap().unwrap().body, "edited after");
+    assert_eq!(s.entry(new).unwrap().unwrap().body, "made after");
+}
+
+#[test]
+fn a_nonce_cache_that_cannot_be_written_fails_no_save() {
+    let f = Fixture::new();
+    let c = f.open();
+    let s = create(&c, "pw");
+    crate::heap::fail_cache_writes(true);
+    let saved = s.save(None, EntryKind::Note, None, "retry".into(), "".into());
+    crate::heap::fail_cache_writes(false);
+    assert!(saved.is_ok(), "the note is on disk: {saved:?}");
+    s.lock().unwrap();
+    assert_eq!(titles(&unlock(&f.open(), "pw").unwrap()), ["retry"]);
+}
+
+#[test]
+fn a_nonce_cache_that_cannot_be_written_still_remaps_after_reclaim() {
+    let f = Fixture::new();
+    let c = f.open();
+    let s = create(&c, "pw");
+    let id = s.save(None, EntryKind::Note, None, "photo".into(), "x".repeat(10_000)).unwrap();
+    let photo: Vec<u8> = (0..9_000u32).map(|i| (i % 251) as u8).collect();
+    let a = s.add_attachment(id.clone(), photo.clone(), "image/jpeg".into(), None, 0, 1, 1, String::new()).unwrap().attachment_id;
+    s.save(Some(id.clone()), EntryKind::Note, None, "photo".into(), "short".into()).unwrap();
+    let pads = s.reclaimable_blocks().unwrap();
+    assert!(pads > 0);
+    let before = f.len();
+    crate::heap::fail_cache_writes(true);
+    let freed = c.reclaim_space(s.clone());
+    crate::heap::fail_cache_writes(false);
+    assert_eq!(freed.unwrap(), pads);
+    assert!(f.len() < before);
+    assert_eq!(s.attachment_data(a.clone()).unwrap(), photo, "indices moved with the blocks");
+    s.save(Some(id.clone()), EntryKind::Note, None, "photo".into(), "after reclaim".into()).unwrap();
+    s.lock().unwrap();
+
+    let s = unlock(&f.open(), "pw").unwrap();
+    assert_eq!(s.entry(id).unwrap().unwrap().body, "after reclaim");
+    assert_eq!(s.attachment_data(a).unwrap(), photo);
+}
+
+#[test]
+fn task_boxes_are_counted_outside_code() {
+    let body = "- [ ] a\n- [x] b\n  * [X] c\n```\n- [ ] not in code\n```\n> - [ ] quoted\n1. [ ] numbered\n- [] no\n-[ ] no\n- [ ]tight";
+    assert_eq!(crate::session::checks(body), (2, 5));
+    let f = Fixture::new();
+    let s = create(&f.open(), "pw");
+    s.save(None, EntryKind::Todo, None, "trip".into(), "- [x] tickets\n- [ ] bag\n- [ ] keys".into()).unwrap();
+    let e = &s.entries().unwrap()[0];
+    assert_eq!((e.checks_done, e.checks_total), (1, 3));
+}
+
+#[test]
+fn history_shows_older_texts_until_purged_and_restores_them() {
+    use crate::session::PurgeMode;
+    let f = Fixture::new();
+    let c = f.open();
+    let s = create(&c, "pw");
+    let id = s.save(None, EntryKind::Note, None, "t".into(), "first".into()).unwrap();
+    s.save(Some(id.clone()), EntryKind::Note, None, "t".into(), "second".into()).unwrap();
+    assert!(s.history(id.clone()).unwrap().is_empty(), "immediate mode keeps nothing");
+    s.set_purge_mode(PurgeMode::Manual).unwrap();
+    s.lock().unwrap();
+
+    let s = unlock(&c, "pw").unwrap();
+    s.save(Some(id.clone()), EntryKind::Note, None, "t".into(), "third".into()).unwrap();
+    s.set_pinned(vec![id.clone()], true).unwrap();
+    let h = s.history(id.clone()).unwrap();
+    assert_eq!(h.iter().map(|r| r.body.as_str()).collect::<Vec<_>>(), ["second"], "one per text, the current one left out");
+    s.restore_revision(id.clone(), h[0].revision_id.clone()).unwrap();
+    let e = s.entry(id.clone()).unwrap().unwrap();
+    assert_eq!(e.body, "second");
+    assert!(e.pinned, "only the text comes back");
+    s.purge_now().unwrap();
+    assert!(s.history(id.clone()).unwrap().is_empty());
+    assert!(s.restore_revision(id, h[0].revision_id.clone()).is_err());
+}
+
+#[test]
+fn a_burnt_entry_is_erased_at_once_even_in_manual_mode() {
+    use crate::session::PurgeMode;
+    let f = Fixture::new();
+    let c = f.open();
+    let s = create(&c, "pw");
+    s.set_purge_mode(PurgeMode::Manual).unwrap();
+    let id = s.save(None, EntryKind::Note, None, "secret".into(), "v1".into()).unwrap();
+    let a = s.add_attachment(id.clone(), vec![7; 9000], "image/jpeg".into(), None, 0, 1, 1, String::new()).unwrap().attachment_id;
+    let keep = s.save(None, EntryKind::Note, None, "keep".into(), "x".into()).unwrap();
+    s.lock().unwrap();
+
+    let s = unlock(&c, "pw").unwrap();
+    s.save(Some(id.clone()), EntryKind::Note, None, "secret".into(), "v2".into()).unwrap();
+    assert!(s.pending_purge_blocks().unwrap() > 0, "manual mode keeps v1 for now");
+    let pads = s.reclaimable_blocks().unwrap();
+    assert_eq!(s.burn(vec![id.clone()]).unwrap(), 1);
+    assert!(s.entry(id.clone()).unwrap().is_none());
+    assert_eq!(s.pending_purge_blocks().unwrap(), 0, "nothing of it waits");
+    assert!(s.reclaimable_blocks().unwrap() > pads + 2, "revisions and the photo erased");
+    assert!(s.attachment_data(a.clone()).is_err());
+    s.lock().unwrap();
+
+    let s = unlock(&c, "pw").unwrap();
+    assert_eq!(titles(&s), ["keep"]);
+    assert!(s.entry(keep).unwrap().is_some());
+    assert!(s.attachment_data(a).is_err());
+}
+
+#[test]
+fn entries_burn_when_their_time_comes() {
+    let f = Fixture::new();
+    let s = create(&f.open(), "pw");
+    let soon = s.save(None, EntryKind::Note, None, "soon".into(), "".into()).unwrap();
+    let later = s.save(None, EntryKind::Note, None, "later".into(), "".into()).unwrap();
+    let read = s.save(None, EntryKind::Note, None, "read".into(), "".into()).unwrap();
+    s.set_burn(soon.clone(), Some(1_000), false).unwrap();
+    s.set_burn(later.clone(), Some(5_000), false).unwrap();
+    s.set_burn(read.clone(), None, true).unwrap();
+    let e = s.entry(read.clone()).unwrap().unwrap();
+    assert!(e.burn_on_read && e.burn_at_ms.is_none());
+    assert_eq!(s.entry(later.clone()).unwrap().unwrap().burn_at_ms, Some(5_000));
+    assert_eq!(s.burn_due(2_000).unwrap(), 1);
+    let mut t = titles(&s);
+    t.sort();
+    assert_eq!(t, ["later", "read"]);
+    s.set_burn(later.clone(), None, false).unwrap();
+    assert_eq!(s.burn_due(9_000).unwrap(), 0);
+    assert!(s.set_burn(later, Some(-1), false).is_err());
+}
+
+#[test]
+fn read_only_and_doing_are_flags_and_ticking_off_ends_doing() {
+    let f = Fixture::new();
+    let s = create(&f.open(), "pw");
+    let n = s.save(None, EntryKind::Note, None, "n".into(), "".into()).unwrap();
+    s.set_read_only(vec![n.clone()], true).unwrap();
+    assert!(s.entry(n.clone()).unwrap().unwrap().read_only);
+    s.set_read_only(vec![n.clone()], false).unwrap();
+    assert!(!s.entries().unwrap()[0].read_only);
+
+    let t = s.save(None, EntryKind::Todo, None, "task".into(), "".into()).unwrap();
+    s.set_done(t.clone(), true).unwrap();
+    s.set_doing(vec![t.clone()], true).unwrap();
+    let e = s.entry(t.clone()).unwrap().unwrap();
+    assert!(e.doing && !e.done, "into progress unticks");
+    s.set_done(t.clone(), true).unwrap();
+    let e = s.entry(t.clone()).unwrap().unwrap();
+    assert!(e.done && !e.doing);
+    s.set_doing(vec![t.clone()], true).unwrap();
+    assert!(s.complete(t.clone(), 20_000).unwrap().is_none());
+    assert!(!s.entry(t).unwrap().unwrap().doing);
+}
+
+#[test]
+fn a_restored_version_keeps_the_replaced_text_in_the_history() {
+    use crate::session::PurgeMode;
+    let f = Fixture::new();
+    let c = f.open();
+    let s = create(&c, "pw");
+    s.set_purge_mode(PurgeMode::Manual).unwrap();
+    let id = s.save(None, EntryKind::Note, None, "t".into(), "old".into()).unwrap();
+    s.lock().unwrap();
+
+    let s = unlock(&c, "pw").unwrap();
+    s.save(Some(id.clone()), EntryKind::Note, None, "t".into(), "new".into()).unwrap();
+    let old = s.history(id.clone()).unwrap();
+    assert_eq!(old.iter().map(|r| r.body.as_str()).collect::<Vec<_>>(), ["old"]);
+    s.restore_revision(id.clone(), old[0].revision_id.clone()).unwrap();
+    assert_eq!(s.history(id.clone()).unwrap().iter().map(|r| r.body.as_str()).collect::<Vec<_>>(), ["new"], "the current text is not repeated");
+    s.lock().unwrap();
+
+    let s = unlock(&f.open(), "pw").unwrap();
+    assert_eq!(s.entry(id.clone()).unwrap().unwrap().body, "old");
+    let h = s.history(id).unwrap();
+    assert!(h.iter().any(|r| r.body == "new"), "the replaced edit survived the reopen");
+}
+
+#[test]
+fn a_read_only_entry_keeps_its_text_and_attachments() {
+    use crate::container::CoreError;
+    let f = Fixture::new();
+    let s = create(&f.open(), "pw");
+    let id = s.save(None, EntryKind::Note, None, "t".into(), "text".into()).unwrap();
+    let a = s.add_attachment(id.clone(), vec![1; 100], "audio/aac".into(), None, 10, 0, 0, String::new()).unwrap().attachment_id;
+    s.save(Some(id.clone()), EntryKind::Note, None, "t".into(), "text 2".into()).unwrap();
+    s.set_read_only(vec![id.clone()], true).unwrap();
+    assert!(matches!(s.save(Some(id.clone()), EntryKind::Note, None, "t".into(), "changed".into()), Err(CoreError::ReadOnly)));
+    assert!(matches!(s.add_attachment(id.clone(), vec![2; 10], "audio/aac".into(), None, 1, 0, 0, String::new()), Err(CoreError::ReadOnly)));
+    assert!(matches!(s.remove_attachment(id.clone(), a.clone()), Err(CoreError::ReadOnly)));
+    assert!(matches!(s.reorder_attachments(id.clone(), vec![a.clone()]), Err(CoreError::ReadOnly)));
+    // The same text again and the other settings still go through.
+    s.save(Some(id.clone()), EntryKind::Note, None, "t".into(), "text 2".into()).unwrap();
+    s.set_pinned(vec![id.clone()], true).unwrap();
+    s.set_read_only(vec![id.clone()], false).unwrap();
+    s.save(Some(id.clone()), EntryKind::Note, None, "t".into(), "changed".into()).unwrap();
+    let e = s.entry(id).unwrap().unwrap();
+    assert_eq!((e.body.as_str(), e.pinned, e.attachments.len()), ("changed", true, 1));
 }

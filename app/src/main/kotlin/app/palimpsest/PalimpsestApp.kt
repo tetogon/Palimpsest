@@ -59,6 +59,9 @@ class PalimpsestApp : Application() {
         scope.launch { repository.lock() }
     }
 
+    /** A shake or the volume key (see [MainActivity]): lock now, off the main thread. */
+    fun lockNow() = lock()
+
     private fun lockWhenLeavingApp() {
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStop(owner: LifecycleOwner) {

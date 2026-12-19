@@ -268,6 +268,10 @@ tag u8 ‖ len (LEB128, ≤ 4 bytes, ≤ 2²⁰) ‖ value[len]
 | 0x15 | `order` | u32 LE, a folder's place among the folders with the same parent; absent = after the ordered ones, by name | PUT of a folder |
 | 0x16 | `due` | u32 LE, days since 1970-01-01 | PUT of a to-do |
 | 0x17 | `repeat` | 5 bytes: unit u8 (1 day, 2 week, 3 month, 4 year) ‖ every u16 LE 1..=999 ‖ weekdays u8 (bit 0 Monday … bit 6 Sunday; weeks only, 0 = the due date's) ‖ day u8 1..=31 (months and years: the day of the month, clamped to the month's length; 0 = the due date's). Ignored without `due` | PUT of a to-do |
+| 0x18 | `read_only` | u8 = 1: the entry opens for reading only, and its title, body and attachments are not changed (the core refuses) until the flag is taken off; its other attributes may change | PUT |
+| 0x19 | `burn_at` | u64 LE, unix ms: once past, the app deletes the entry (DELETE) and erases every revision and attachment of it at once, whatever the purge mode (§8.2) | PUT |
+| 0x1A | `burn_on_read` | u8 = 1: the next time the entry is opened it is deleted and erased the same way; the app shows it until it is closed | PUT |
+| 0x1B | `doing` | u8 = 1: a to-do in progress. Ticking the to-do off removes it | PUT of a to-do |
 | 0x40–0x7F | settings (§10) | | settings PUT |
 
 Folders form a tree through `folder`. A parent that does not exist (deleted, or not yet
@@ -354,7 +358,12 @@ new.supersedes = ⋃(h.supersedes ∪ {h.op_id}) over every head the editor saw
 * One PUT head is the normal state. A DELETE head with no PUT heads means the entry is deleted.
 * Several PUT heads are a **conflict** (concurrent edits). The head with the largest
   `(hlc, session_id)` is shown, with a note "there is another version". A conflict is
-  resolved by a new PUT that replaces both.
+  resolved by a new PUT that replaces both. Whatever that PUT is (an edit, a pin, a move),
+  the text of each other version that changed since the latest common ancestor still in the
+  log, and that the new body does not already contain, is added at the end of the body after
+  a line `———` (its title first, if that changed too). If only the other side changed the
+  text and the new body is the shown one unchanged, the other's text takes its place. No
+  edit made apart is dropped unseen.
 * Attachments (§6.4) and tags of concurrent PUT heads are merged into the head shown, and so
   into the PUT that replaces them, whether or not the text differs: three-way against the
   latest common ancestor still in the log (in its `supersedes` and theirs), keyed by the

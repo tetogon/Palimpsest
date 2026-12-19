@@ -26,6 +26,7 @@ import app.palimpsest.ffi.ImportResult
 import app.palimpsest.ffi.MergeResult
 import app.palimpsest.SyncFileProblem
 import app.palimpsest.VaultRepository
+import app.palimpsest.ffi.EntryDetail
 import app.palimpsest.ffi.EntryKind
 import app.palimpsest.ffi.EntrySummary
 import app.palimpsest.ffi.Folder
@@ -35,6 +36,8 @@ import app.palimpsest.ffi.Session
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -59,9 +62,126 @@ data class Draft(
     /** To-dos: days since 1970-01-01. */
     val dueDate: Int? = null,
     val repeat: app.palimpsest.ffi.Repeat? = null,
+    /** The settings below the text as stored: only those changed here are written back. */
+    val base: Meta = Meta(),
+    /** Tells this opening of the editor from any later one (work that outlives it checks). */
+    val token: Long = Meta.nextToken(),
+    /** Opens for reading only; set and cleared straight in the entry, not through saves. */
+    val readOnly: Boolean = false,
+    /** When the entry burns (unix ms), if it does. */
+    val burnAtMs: Long? = null,
+    val burnOnRead: Boolean = false,
+    /**
+     * Opened to be read once (or burnt on time while open): never saved, and the entry burns as
+     * the editor closes or the vault locks. Until then it is whole, attachments too.
+     */
+    val burnt: Boolean = false,
 ) {
     val dirty get() = title != savedTitle || body != savedBody
     val empty get() = title.isBlank() && body.isBlank()
+    val meta get() = Meta(done, diaryDate, folderId, color, pinned, tags, dueDate, repeat)
+    val metaDirty get() = meta != base
+
+    /**
+     * After a sync brought in [e] (this entry as stored now): what was not changed here takes
+     * the stored value; what was changed here stays. Text changed on both sides keeps this
+     * side's and offers the other as a conflict, as for concurrent versions.
+     */
+    fun rebase(e: EntryDetail): Draft {
+        val b = base
+        fun <T> pick(mine: T, was: T, theirs: T) = if (mine == was) theirs else mine
+        val clash = body != savedBody && e.body != savedBody && e.body != body
+        return copy(
+            title = pick(title, savedTitle, e.title),
+            body = pick(body, savedBody, e.body),
+            savedTitle = e.title,
+            savedBody = e.body,
+            done = pick(done, b.done, e.done),
+            diaryDate = pick(diaryDate, b.diaryDate, e.diaryDate),
+            folderId = pick(folderId, b.folderId, e.folderId),
+            color = pick(color, b.color, e.color),
+            pinned = pick(pinned, b.pinned, e.pinned),
+            tags = pick(tags, b.tags, e.tags),
+            dueDate = pick(dueDate, b.dueDate, e.dueDate),
+            repeat = pick(repeat, b.repeat, e.repeat),
+            base = Meta.of(e),
+            attachments = e.attachments,
+            updatedMs = e.updatedMs,
+            readOnly = e.readOnly,
+            burnAtMs = e.burnAtMs,
+            burnOnRead = e.burnOnRead,
+            conflictBody = (if (clash) e.body else null) ?: conflictBody ?: e.conflictBody?.takeIf { it != body },
+        )
+    }
+
+    /**
+     * After [saved] (a copy of this draft taken for the save) went into the entry, which now
+     * reads [e]: the text of [saved] counts as saved, and each setting not changed meanwhile
+     * takes its stored form (a repeat rule anchored to its date, tags tidied), so the next
+     * change compares with what is really stored.
+     */
+    fun afterSave(saved: Draft, id: String, e: EntryDetail): Draft {
+        fun <T> pick(now: T, then: T, stored: T) = if (now == then) stored else now
+        // The core may have added another version's text (or taken it, for unchanged text).
+        val added = if (e.body != saved.body && e.body.startsWith(saved.body)) e.body.removePrefix(saved.body) else null
+        return copy(
+            entryId = id,
+            savedTitle = saved.title,
+            body = when {
+                body == saved.body -> e.body
+                added != null -> body + added
+                else -> body
+            },
+            savedBody = e.body,
+            done = pick(done, saved.done, e.done),
+            diaryDate = pick(diaryDate, saved.diaryDate, e.diaryDate),
+            folderId = pick(folderId, saved.folderId, e.folderId),
+            color = pick(color, saved.color, e.color),
+            pinned = pick(pinned, saved.pinned, e.pinned),
+            tags = pick(tags, saved.tags, e.tags),
+            dueDate = pick(dueDate, saved.dueDate, e.dueDate),
+            repeat = pick(repeat, saved.repeat, e.repeat),
+            base = Meta.of(e),
+            updatedMs = e.updatedMs,
+            readOnly = e.readOnly,
+            burnAtMs = e.burnAtMs,
+            burnOnRead = e.burnOnRead,
+        )
+    }
+}
+
+/** [Draft.conflictBody] taken into the text below a separator, as the core would (spec §7.1). */
+fun Draft.withConflict(): Draft {
+    val other = conflictBody ?: return this
+    val joined = when {
+        other.isBlank() || body.contains(other) -> body
+        body.isBlank() -> other
+        else -> body.trimEnd() + "\n\n———\n\n" + other
+    }
+    return copy(body = joined, conflictBody = null)
+}
+
+/** Which draft work was started for, without its text: see [Draft.token]. */
+data class DraftRef(val token: Long, val entryId: String?) {
+    constructor(d: Draft) : this(d.token, d.entryId)
+}
+
+/** An entry's settings besides its text, as the editor holds them. */
+data class Meta(
+    val done: Boolean = false,
+    val diaryDate: Int? = null,
+    val folderId: String? = null,
+    val color: Int = 0,
+    val pinned: Boolean = false,
+    val tags: List<String> = emptyList(),
+    val dueDate: Int? = null,
+    val repeat: app.palimpsest.ffi.Repeat? = null,
+) {
+    companion object {
+        private val tokens = java.util.concurrent.atomic.AtomicLong()
+        fun nextToken() = tokens.incrementAndGet()
+        fun of(e: EntryDetail) = Meta(e.done, e.diaryDate, e.folderId, e.color, e.pinned, e.tags, e.dueDate, e.repeat)
+    }
 }
 
 data class NextDue(val title: String, val day: Int)
@@ -146,6 +266,8 @@ data class UiState(
     val exportReady: Boolean = false,
     /** A photo being cropped before it is stored; decoded in memory only. */
     val cropping: Bitmap? = null,
+    /** Earlier versions of the open entry's text, while that list is shown. */
+    val history: List<app.palimpsest.ffi.Revision>? = null,
 )
 
 /** [id] and every folder below it. The list is the tree depth first, so they follow [id]. */
@@ -213,7 +335,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val player = VoicePlayer()
 
     init {
-        repo.beforeLock = { session -> saveDraft(session) }
+        repo.beforeLock = { session ->
+            burnOpen(session)
+            try {
+                saveDraft(session)
+            } catch (e: Exception) {
+                // The lock goes ahead regardless: what could not be saved waits, sealed.
+                sealUnsaved(session)
+            }
+        }
         repo.onBackground = { session ->
             session?.let(::autosave)
             autoSync(throttled = true)
@@ -221,7 +351,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             while (true) {
                 delay(AUTOSAVE_MS)
-                repo.session.value?.let { s -> runCatching { autosave(s) } }
+                repo.session.value?.let { s ->
+                    try {
+                        autosave(s)
+                    } catch (e: Exception) {
+                        failSave(e)
+                    }
+                }
+            }
+        }
+        // An entry opened to be read once burns when its editor goes, however it goes (back, a
+        // link, the graph); [closeEditor] and the lock burn it first themselves.
+        viewModelScope.launch(Dispatchers.IO) {
+            var reading: String? = null
+            _ui.map { s -> (s.screen as? Screen.Editor)?.draft?.takeIf { it.burnt }?.entryId }
+                .distinctUntilChanged()
+                .collect { now ->
+                    val left = reading
+                    reading = now
+                    if (left != null) repo.session.value?.let { s -> runCatching { burnLeft(s, left) } }
+                }
+        }
+        // Entries burn on time while the vault is open, not only at the next unlock.
+        viewModelScope.launch(Dispatchers.IO) {
+            while (true) {
+                delay(BURN_CHECK_MS)
+                repo.session.value?.let { s -> runCatching { if (burnDue(s)) refresh(s) } }
             }
         }
         // The session's last blocks (its end chaff) are written at lock: send them out then.
@@ -233,12 +388,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             repo.session.collect { session ->
                 if (session == null) {
+                    cropFor = null
                     withMain { player.stop() }
                     thumbs.evictAll()
                     embeds.evictAll()
                     _ui.value = UiState(appSettings = settings.values.value, syncName = syncName())
                 } else {
                     showList(session)
+                    restoreUnsaved(session)
                     autoSync()
                 }
             }
@@ -311,12 +468,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** From the entry being edited: the whole graph, on this entry; Back returns to it. */
-    fun openGraphHere() = work {
+    fun openGraphHere() {
+        val token = draft()?.token ?: return
+        openGraphHere(token)
+    }
+
+    private fun openGraphHere(token: Long) = work {
         withMain { stopVoice() }
         val session = repo.session.value ?: return@work
-        saveDraft(session)
-        val editor = _ui.value.screen as? Screen.Editor ?: return@work
-        val id = draft()?.entryId ?: return@work
+        saveDraft(session, only = token)
+        val editor = (_ui.value.screen as? Screen.Editor)?.takeIf { it.draft.token == token } ?: return@work
+        val id = editor.draft.entryId ?: return@work
         refresh(session)
         _ui.update { it.copy(screen = Screen.Graph(focus = id, back = Back.Entry(id, editor.back)), links = session.noteLinks()) }
     }
@@ -349,19 +511,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** From the links of the entry being edited: [fromId] (an entry or a folder) links to it. */
-    fun linkHere(fromId: String) = work {
-        val session = repo.session.value ?: return@work
-        saveDraft(session)
-        val here = draft()?.entryId ?: return@work
-        if (fromId != here) link(session, fromId, here)
-        refresh(session)
-        _ui.update { it.copy(links = session.noteLinks()) }
+    fun linkHere(fromId: String) {
+        val token = draft()?.token ?: return
+        work {
+            val session = repo.session.value ?: return@work
+            saveDraft(session, only = token)
+            val here = entryOf(token) ?: return@work
+            if (fromId != here) link(session, fromId, here)
+            refresh(session)
+            _ui.update { it.copy(links = session.noteLinks()) }
+        }
     }
 
     /** From the links of the entry being edited: [fromId] stops linking to it. */
-    fun unlinkHere(fromId: String) = work {
+    fun unlinkHere(fromId: String) {
+        val here = draft()?.entryId ?: return
+        unlink(fromId, here)
+    }
+
+    private fun unlink(fromId: String, here: String) = work {
         val session = repo.session.value ?: return@work
-        val here = draft()?.entryId ?: return@work
         unlink(session, fromId, here)
         refresh(session)
         _ui.update { it.copy(links = session.noteLinks()) }
@@ -414,13 +583,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun open(session: Session, id: String, back: Back? = null) {
         val e = session.entry(id) ?: return
+        // Read once: it burns when this editor closes (see [burnLeft]), so its photos, voice
+        // notes and files can still be opened meanwhile.
+        val burnt = e.burnOnRead
         val draft = Draft(
             entryId = id, kind = e.kind, title = e.title, body = e.body, savedTitle = e.title, savedBody = e.body,
             done = e.done, diaryDate = e.diaryDate, updatedMs = e.updatedMs, folderId = e.folderId,
             color = e.color, pinned = e.pinned, attachments = e.attachments, tags = e.tags, conflictBody = e.conflictBody,
-            dueDate = e.dueDate, repeat = e.repeat,
+            dueDate = e.dueDate, repeat = e.repeat, base = Meta.of(e),
+            readOnly = e.readOnly || burnt, burnAtMs = e.burnAtMs, burnOnRead = e.burnOnRead, burnt = burnt,
         )
-        _ui.update { it.copy(screen = Screen.Editor(draft, back = back), links = session.noteLinks()) }
+        _ui.update { it.copy(screen = Screen.Editor(draft, back = back), links = session.noteLinks(), history = null) }
     }
 
     /** A new note lands in the folder being viewed; a diary entry on [day] (default today). */
@@ -531,11 +704,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** A new top-level folder, and the entry being edited moved into it. */
     fun createFolderForDraft(name: String) {
         if (name.isBlank()) return
+        val token = draft()?.token ?: return
         quiet {
             val session = repo.session.value ?: return@quiet
             val id = session.createFolder(name.trim(), null)
             refresh(session)
-            withMain { setDraftFolder(id) }
+            // Into the draft it was made for, not one opened meanwhile.
+            editDraft { if (it.token == token) it.copy(folderId = id) else it }
         }
     }
 
@@ -620,36 +795,152 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun nextDueShown() = _ui.update { it.copy(nextDue = null) }
 
     /** A new date moves the series: what the rule took from the old date it takes from this one. */
-    fun setDraftDue(day: Int?) = editDraft { d -> d.copy(dueDate = day, repeat = if (day == null) null else d.repeat?.let { reanchor(it, d.dueDate) }) }
+    fun setDraftDue(day: Int?) = if (guarded()) Unit else editDraft { d -> d.copy(dueDate = day, repeat = if (day == null) null else d.repeat?.let { reanchor(it, d.dueDate) }) }
 
     /** [start]: the day the series starts; without one, a to-do without a date gets its first day from today. */
-    fun setDraftRepeat(rule: app.palimpsest.ffi.Repeat?, start: Int? = null) = editDraft { d ->
+    fun setDraftRepeat(rule: app.palimpsest.ffi.Repeat?, start: Int? = null) = if (guarded()) Unit else editDraft { d ->
         d.copy(repeat = rule, dueDate = start ?: d.dueDate ?: rule?.let { firstDay(it, today()) })
     }
 
-    fun quickAddTodo(text: String) {
+    /** [due]: the day the view shows (today, or the day picked in the calendar), if any. */
+    fun quickAddTodo(text: String, due: Int? = null) {
         if (text.isBlank()) return
         quiet {
             val session = repo.session.value ?: return@quiet
-            session.save(null, EntryKind.TODO, null, text.trim(), "")
+            val id = session.save(null, EntryKind.TODO, null, text.trim(), "")
+            if (due != null) session.setDue(listOf(id), due)
             refresh(session)
         }
     }
 
+    /** A whole new to-do due on [due]. */
+    fun newTask(due: Int?) = _ui.update {
+        it.copy(screen = Screen.Editor(Draft(null, EntryKind.TODO, "", "", "", "", dueDate = due)))
+    }
+
     /** Ticking a repeating to-do moves it to its next day instead; it stays open. */
     fun toggleDraftDone() {
+        if (guarded()) return
         val d = draft() ?: return
         val rule = d.repeat
         val due = d.dueDate
         if (d.done || rule == null || due == null) return editDraft { it.copy(done = !it.done) }
         quiet {
             val session = repo.session.value ?: return@quiet
-            saveDraft(session)
-            val id = draft()?.entryId ?: return@quiet
+            saveDraft(session, only = d.token)
+            val id = entryOf(d.token) ?: return@quiet
             val moved = session.complete(id, today())
-            editDraft { it.copy(dueDate = moved ?: it.dueDate, done = moved == null) }
+            editDraftOf(id) {
+                val due = moved ?: it.dueDate
+                it.copy(dueDate = due, done = moved == null, base = it.base.copy(dueDate = due, done = moved == null))
+            }
         }
     }
+
+    // ---- Read only, burning, history --------------------------------------------------------
+
+    /**
+     * [block] on the open entry, saved first (a new one gets its id); then the draft takes the
+     * entry's flags as stored. Nothing for an entry that burnt or was never written.
+     */
+    private fun onDraftEntry(block: (Session, String) -> Unit) {
+        val d = draft() ?: return
+        if (d.burnt) return
+        quiet {
+            val session = repo.session.value ?: return@quiet
+            saveDraft(session, only = d.token)
+            val id = entryOf(d.token) ?: return@quiet
+            block(session, id)
+            val e = session.entry(id) ?: return@quiet
+            editDraftOf(id) { it.copy(readOnly = e.readOnly, burnAtMs = e.burnAtMs, burnOnRead = e.burnOnRead, updatedMs = e.updatedMs) }
+        }
+    }
+
+    fun setDraftReadOnly(on: Boolean) = onDraftEntry { s, id -> s.setReadOnly(listOf(id), on) }
+
+    /** [atMs]: when it burns (unix ms), or null; [onRead]: when next opened. */
+    fun setDraftBurn(atMs: Long?, onRead: Boolean) = onDraftEntry { s, id ->
+        s.setBurn(id, atMs, onRead)
+        if (atMs != null && atMs <= System.currentTimeMillis()) burnDue(s)
+    }
+
+    fun openHistory() = onDraftEntry { s, id ->
+        val h = s.history(id)
+        val manual = s.purgeMode() == app.palimpsest.ffi.PurgeMode.MANUAL
+        _ui.update { if ((it.screen as? Screen.Editor)?.draft?.entryId == id) it.copy(history = h, purgeManual = manual) else it }
+    }
+
+    fun closeHistory() = _ui.update { it.copy(history = null) }
+
+    /** The text of [r] becomes the entry's text again; the current one goes into the history. */
+    fun restoreRevision(r: app.palimpsest.ffi.Revision) = if (guarded()) Unit else onDraftEntry { s, id ->
+        synchronized(saveLock) {
+            s.restoreRevision(id, r.revisionId)
+            s.entry(id)?.let { e -> editDraftOf(id) { it.rebase(e) } }
+        }
+        _ui.update { it.copy(history = null) }
+    }
+
+    /**
+     * True, with a word to the user, if the open entry is protected from editing (or is being
+     * read once): its text, links, dates, attachments and state stay as they are.
+     */
+    private fun guarded(): Boolean {
+        val d = draft() ?: return false
+        if (!d.readOnly && !d.burnt) return false
+        fail(R.string.entry_read_only)
+        return true
+    }
+
+    /** The open entry, if it was opened to be read once, burns now. */
+    private fun burnOpen(session: Session) {
+        val id = draft()?.takeIf { it.burnt }?.entryId ?: return
+        burnLeft(session, id)
+    }
+
+    private fun burnLeft(session: Session, id: String) {
+        val gone = synchronized(saveLock) { session.burn(listOf(id)) } > 0u
+        if (gone) refresh(session)
+    }
+
+    /**
+     * Burns what is due. If the open entry was among them, its editor goes too: a save of it
+     * would bring it back.
+     */
+    private fun burnDue(session: Session): Boolean = synchronized(saveLock) {
+        val burnt = session.burnDue(System.currentTimeMillis()) > 0u
+        if (burnt) {
+            val id = draft()?.entryId
+            if (id != null && session.entry(id) == null) {
+                editDraftOf(id) { it.copy(burnt = true) }
+                _ui.update { it.copy(screen = Screen.EntryList, info = R.string.burnt_while_open, history = null) }
+            }
+        }
+        burnt
+    }
+
+    // ---- Board -------------------------------------------------------------------------------
+
+    /** A to-do onto a column of the board. Done ticks it off (a repeating one moves on). */
+    fun moveTask(id: String, to: TaskColumn) = quiet {
+        val session = repo.session.value ?: return@quiet
+        val e = _ui.value.entries.firstOrNull { it.entryId == id } ?: return@quiet
+        if (TaskColumn.of(e) == to) return@quiet
+        when (to) {
+            TaskColumn.TODO -> {
+                if (e.doing) session.setDoing(listOf(id), false)
+                if (e.done) session.setDone(id, false)
+            }
+            TaskColumn.DOING -> session.setDoing(listOf(id), true)
+            TaskColumn.DONE -> {
+                val next = session.complete(id, today())
+                if (next != null) _ui.update { it.copy(nextDue = NextDue(e.title, next)) }
+            }
+        }
+        refresh(session)
+    }
+
+    fun setTodoView(view: AppSettings.TodoView) = updateAppSettings(_ui.value.appSettings.copy(todoView = view))
 
     // ---- Tags -------------------------------------------------------------------------------
 
@@ -700,10 +991,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun reorderAttachments(order: List<String>) {
+        if (guarded()) return
         editDraft { d -> d.copy(attachments = order.mapNotNull { id -> d.attachments.firstOrNull { it.attachmentId == id } }) }
+        val id = draft()?.entryId ?: return
         quiet {
             val session = repo.session.value ?: return@quiet
-            val id = draft()?.entryId ?: return@quiet
             session.reorderAttachments(id, order)
             refresh(session)
         }
@@ -729,13 +1021,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         runCatching { repo.session.value?.attachmentData(id)?.let(ImagePrep::decode) }.getOrNull()
     }
 
-    /** Attachments need an entry to hang on: a new draft is saved first. */
-    private fun ensureSaved(session: Session): String? {
-        val d = draft() ?: return null
+    /**
+     * Attachments need an entry to hang on: a new draft is saved first. [token] is the draft the
+     * attachment was started from; null if that one is no longer open (and was never saved).
+     */
+    private fun ensureSaved(session: Session, token: Long): String? = synchronized(saveLock) {
+        val d = draft()?.takeIf { it.token == token } ?: return null
         d.entryId?.let { return it }
         val id = session.save(null, d.kind, d.folderId, d.title, d.body)
-        editDraft { it.copy(entryId = id, savedTitle = it.title, savedBody = it.body) }
-        return id
+        markSaved(d, id, meta = false)
+        id
     }
 
     /** What goes into the container for one attachment. */
@@ -749,17 +1044,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val name: String = "",
     )
 
-    private fun attach(prepare: () -> Upload?) {
+    /**
+     * For [forDraft] (default: the draft open now): a slow [prepare] does not move it onto an
+     * entry opened meanwhile.
+     */
+    private fun attach(forDraft: DraftRef? = draft()?.let(::DraftRef), prepare: () -> Upload?) {
+        val start = forDraft ?: return
+        if (draft()?.token != start.token) return fail(R.string.attachment_failed)
+        if (guarded()) return
         _ui.update { it.copy(attaching = true) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val session = repo.session.value ?: return@launch
                 val u = prepare() ?: return@launch
-                val id = ensureSaved(session) ?: return@launch
+                val id = start.entryId ?: ensureSaved(session, start.token)
+                if (id == null) {
+                    u.data.fill(0)
+                    fail(R.string.attachment_failed)
+                    return@launch
+                }
                 session.addAttachment(id, u.data, u.mime, u.thumbnail, u.durationMs, u.width, u.height, u.name)
                 u.data.fill(0)
                 val list = session.entry(id)?.attachments.orEmpty()
-                editDraft { it.copy(attachments = list) }
+                editDraftOf(id) { it.copy(attachments = list) }
                 refresh(session)
             } catch (e: FilePrep.TooLarge) {
                 fail(R.string.file_too_large, FilePrep.MAX_MB.toString())
@@ -781,11 +1088,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         ImagePrep.load(raw).also { raw.fill(0) }
     }
 
+    /**
+     * Which draft the photo being cropped is for: its token and entry id only, no text. Set when
+     * it starts loading; cleared when the crop ends and at lock.
+     */
+    @Volatile
+    private var cropFor: DraftRef? = null
+
     private fun toCrop(load: () -> Bitmap) {
+        if (guarded()) return
+        val start = draft()?.let(::DraftRef) ?: return
+        cropFor = start
         _ui.update { it.copy(attaching = true) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val bitmap = load()
+                // Another entry opened while it loaded: the photo is not offered there.
+                if (draft()?.token != start.token) {
+                    cropFor = null
+                    bitmap.recycle()
+                    fail(R.string.attachment_failed)
+                    return@launch
+                }
                 _ui.update { it.copy(cropping = bitmap) }
             } catch (e: Exception) {
                 fail(R.string.attachment_failed)
@@ -797,13 +1121,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun finishCrop(bitmap: Bitmap, crop: android.graphics.RectF) {
         _ui.update { it.copy(cropping = null) }
-        attach {
+        val target = cropFor
+        cropFor = null
+        attach(target) {
             val p = ImagePrep.finish(bitmap, crop)
             Upload(p.jpeg, "image/jpeg", p.thumbnail, width = p.width, height = p.height)
         }
     }
 
-    fun cancelCrop() = _ui.update { it.copy(cropping = null) }
+    fun cancelCrop() {
+        cropFor = null
+        _ui.update { it.copy(cropping = null) }
+    }
 
     fun attachVoice(audio: ByteArray, durationMs: Long) = attach {
         Upload(audio, "audio/aac", durationMs = durationMs)
@@ -859,15 +1188,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         done(R.string.file_saved)
     }
 
-    fun removeAttachment(a: AttachmentInfo) = quiet {
+    fun removeAttachment(a: AttachmentInfo) {
+        if (guarded()) return
+        val id = draft()?.entryId ?: return
+        removeAttachment(id, a)
+    }
+
+    private fun removeAttachment(id: String, a: AttachmentInfo) = quiet {
         val session = repo.session.value ?: return@quiet
-        val id = draft()?.entryId ?: return@quiet
         if (player.playingId == a.attachmentId) stopVoice()
         session.removeAttachment(id, a.attachmentId)
         thumbs.remove(a.attachmentId)
         embeds.remove(a.attachmentId)
         val list = session.entry(id)?.attachments.orEmpty()
-        editDraft { d ->
+        editDraftOf(id) { d ->
             val body = d.body.split('\n').filterNot { Md.parseEmbed(it)?.id == a.attachmentId }.joinToString("\n")
             d.copy(attachments = list, body = body)
         }
@@ -903,7 +1237,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleDraftPinned() = editDraft { it.copy(pinned = !it.pinned) }
 
-    fun setDraftDiaryDate(day: java.time.LocalDate) = editDraft { it.copy(diaryDate = day.toEpochDay().toInt()) }
+    fun setDraftDiaryDate(day: java.time.LocalDate) = if (guarded()) Unit else editDraft { it.copy(diaryDate = day.toEpochDay().toInt()) }
 
     fun setDiaryCalendar(on: Boolean) = updateAppSettings(_ui.value.appSettings.copy(diaryCalendar = on))
 
@@ -913,16 +1247,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun editTitle(title: String) {
         repo.touch()
+        if (guarded()) return
         editDraft { it.copy(title = title) }
     }
 
     fun editBody(body: String) {
         repo.touch()
+        if (guarded()) return
         editDraft { it.copy(body = body) }
     }
 
-    fun appendConflict() = editDraft { d ->
-        d.copy(body = d.body + "\n\n———\n\n" + d.conflictBody.orEmpty(), conflictBody = null)
+    /** Saved at once: the entry then holds both texts, whatever is edited next. */
+    fun appendConflict() {
+        if (guarded()) return
+        editDraft { it.withConflict() }
+        quiet { repo.session.value?.let(::saveDraft) }
     }
 
     /** Back to where the entry was opened from: the linking entry, the graph or the list. */
@@ -930,6 +1269,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         withMain { stopVoice() }
         val session = repo.session.value ?: return@work
         val back = (_ui.value.screen as? Screen.Editor)?.back
+        burnOpen(session)
         saveDraft(session)
         when (back) {
             is Back.Entry -> {
@@ -945,9 +1285,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** The editor's delete moves the entry to the trash, with undo on the list. */
-    fun deleteEntry() = work {
+    fun deleteEntry() {
+        val start = draft() ?: return
+        deleteEntry(start.entryId)
+    }
+
+    private fun deleteEntry(id: String?) = work {
         val session = repo.session.value ?: return@work
-        val id = draft()?.entryId
         if (id != null) {
             session.trash(listOf(id))
             _ui.update { it.copy(justTrashed = listOf(id)) }
@@ -1055,7 +1399,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             { resolver.openInputStream(uri) }, { resolver.openOutputStream(uri, "wt") }, { resolver.openFileDescriptor(uri, "rw") }, limit, fresh,
         )
         lastSync = SystemClock.elapsedRealtime()
-        if (result is MergeResult.Merged && result.blocks > 0u) repo.session.value?.let { runCatching { refresh(it) } }
+        if (result is MergeResult.Merged && result.blocks > 0u) repo.session.value?.let { s ->
+            runCatching { refresh(s) }
+            runCatching { rebaseDraft(s) }
+        }
         return result
     }
 
@@ -1210,47 +1557,94 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val saveLock = Any()
 
     /**
-     * The open draft: text revision if it changed, then each attribute; unchanged ones are
-     * no-ops in the core.
+     * The open draft: a text revision if the text changed, then each setting changed in the
+     * editor since it was opened or last saved ([Draft.base]).
      */
-    private fun saveDraft(session: Session): Unit = synchronized(saveLock) {
-        val d = draft() ?: return
-        if (d.entryId == null && d.empty) return
+    /** [only]: save the open draft only if it is still that one (see [Draft.token]). */
+    private fun saveDraft(session: Session, only: Long? = null): Unit = synchronized(saveLock) {
+        val first = draft()?.takeIf { only == null || it.token == only } ?: return
+        if (first.burnt) return
+        if (first.entryId == null && first.empty) return
+        if (first.entryId != null && !first.dirty && !first.metaDirty) return
+        repo.exclusive { saveDraftNow(session, first.token) }
+    }
+
+    /**
+     * [saveDraft] with no merge coming in: an entry a sync changed since the draft last read
+     * it is taken in first ([Draft.rebase]), so the save goes on top of that and not over it.
+     */
+    private fun saveDraftNow(session: Session, token: Long) {
+        fun open() = draft()?.takeIf { it.token == token }
+        open()?.entryId?.let { id ->
+            val e = session.entry(id)
+            val d = open() ?: return
+            if (e != null && d.entryId == id && (e.title != d.savedTitle || e.body != d.savedBody || Meta.of(e) != d.base)) {
+                editDraftOf(id) { it.rebase(e) }
+            }
+        }
+        val ready = open() ?: return
+        if (ready.burnt) return
+        if (ready.entryId == null && ready.empty) return
+        if (ready.entryId != null && !ready.dirty && !ready.metaDirty) return
+        // A version offered for merging and not taken in yet: this save would replace it, so it
+        // goes below the text instead of away (closing the editor would lose the offer).
+        if (ready.conflictBody != null && ready.entryId != null) editDraftOf(ready.entryId) { it.withConflict() }
+        val d = open() ?: return
         val id = if (d.dirty || d.entryId == null) {
             session.save(d.entryId, d.kind, d.folderId, d.title, d.body)
         } else {
             d.entryId
         }
+        // A new entry keeps its id now: should a setting below fail, the next save goes to it
+        // (the settings are then written again) instead of making a second entry.
+        if (d.entryId == null) markSaved(d, id, meta = false)
         val ids = listOf(id)
+        // Only what changed here: the rest may have changed on another phone since (sync).
+        val b = d.base
         if (d.kind == EntryKind.TODO) {
-            session.setDone(id, d.done)
-            session.setDue(ids, d.dueDate)
-            if (d.dueDate != null) session.setRepeat(id, d.repeat, today())
+            if (d.done != b.done) session.setDone(id, d.done)
+            if (d.dueDate != b.dueDate) session.setDue(ids, d.dueDate)
+            // A new date re-anchors the rule (the core keeps it anchored to its date).
+            if (d.dueDate != null && (d.repeat != b.repeat || d.dueDate != b.dueDate)) session.setRepeat(id, d.repeat, today())
         }
-        if (d.kind == EntryKind.DIARY && d.diaryDate != null) session.setDiaryDate(id, d.diaryDate)
-        session.setPinned(ids, d.pinned)
-        session.setColor(ids, d.color)
-        session.moveToFolder(ids, d.folderId)
-        session.setTags(id, d.tags)
-        markSaved(d, id)
+        if (d.kind == EntryKind.DIARY && d.diaryDate != null && d.diaryDate != b.diaryDate) session.setDiaryDate(id, d.diaryDate)
+        if (d.pinned != b.pinned) session.setPinned(ids, d.pinned)
+        if (d.color != b.color) session.setColor(ids, d.color)
+        if (d.folderId != b.folderId) session.moveToFolder(ids, d.folderId)
+        if (d.tags != b.tags) session.setTags(id, d.tags)
+        val stored = session.entry(id)
+        if (stored == null) return markSaved(d, id, meta = true)
+        editDraft { now -> if (now.token != d.token || (now.entryId != d.entryId && now.entryId != id)) now else now.afterSave(d, id, stored) }
     }
 
     /**
-     * The text of the open draft, while the editor stays open: when the app goes to the
+     * The open draft, text and settings, while the editor stays open: when the app goes to the
      * background (the system may kill it there) and every [AUTOSAVE_MS] while it has changes,
      * so a crash loses two minutes at most. Not more often: every save is a commit with its own
      * portion of chaff (docs/t5-simulation.md counts each such save as a write).
      */
-    private fun autosave(session: Session): Unit = synchronized(saveLock) {
-        val d = draft() ?: return
-        if (!d.dirty && d.entryId != null) return
-        if (d.entryId == null && d.empty) return
-        markSaved(d, session.save(d.entryId, d.kind, d.folderId, d.title, d.body))
+    private fun autosave(session: Session) = saveDraft(session)
+
+    /**
+     * The saved text (and with [meta] the settings) are [d]'s; changes made meanwhile stay
+     * unsaved. Another draft open by now is left alone.
+     */
+    private fun markSaved(d: Draft, id: String, meta: Boolean) = editDraft { now ->
+        if (now.token != d.token || now.entryId != d.entryId) now
+        else now.copy(entryId = id, savedTitle = d.title, savedBody = d.body, base = if (meta) d.meta else now.base)
     }
 
-    /** The saved text is [d]'s; typing that happened meanwhile stays unsaved. */
-    private fun markSaved(d: Draft, id: String) = editDraft { now ->
-        if (now.entryId != d.entryId) now else now.copy(entryId = id, savedTitle = d.title, savedBody = d.body)
+    /** The entry id of the draft [token], if that draft is still the one open (and saved). */
+    private fun entryOf(token: Long): String? = draft()?.takeIf { it.token == token }?.entryId
+
+    /** Changes the open draft only if it is still entry [id]. */
+    private fun editDraftOf(id: String, change: (Draft) -> Draft) = editDraft { if (it.entryId == id) change(it) else it }
+
+    /** The open draft takes in what a sync changed in its entry; see [Draft.rebase]. */
+    private fun rebaseDraft(session: Session): Unit = synchronized(saveLock) {
+        val id = draft()?.entryId ?: return
+        val e = session.entry(id) ?: return
+        editDraftOf(id) { it.rebase(e) }
     }
 
 
@@ -1268,6 +1662,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun showList(session: Session) {
+        burnDue(session)
         refresh(session)
         _ui.update { it.copy(screen = Screen.EntryList, error = null, info = null) }
     }
@@ -1277,6 +1672,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 block()
+            } catch (e: CoreException.ReadOnly) {
+                fail(R.string.entry_read_only)
             } catch (e: Exception) {
                 fail(R.string.error_generic)
             }
@@ -1288,6 +1685,60 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun editDraft(change: (Draft) -> Draft) = _ui.update { state ->
         val screen = state.screen as? Screen.Editor ?: return@update state
         state.copy(screen = screen.copy(draft = change(screen.draft)))
+    }
+
+    /** An autosave that did not go through: said, so the text is not taken for saved. */
+    private fun failSave(e: Exception) = fail(
+        when (e) {
+            is CoreException.TooLarge -> R.string.entry_too_large
+            is CoreException.ReadOnly -> R.string.entry_read_only
+            else -> R.string.save_failed
+        },
+    )
+
+    /**
+     * At a lock whose save failed: the open draft, sealed under this vault's key, waits in
+     * memory ([VaultRepository.sealedDraft]) for the next unlock of the same vault.
+     */
+    private fun sealUnsaved(session: Session) {
+        val d = draft() ?: return
+        if (d.burnt || (!d.dirty && !d.metaDirty)) return
+        val bytes = UnsavedDraft.encode(d)
+        try {
+            repo.keepSealed(session.sealDraft(bytes))
+        } catch (_: Exception) {
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    /** After an unlock: a draft sealed at a lock by this vault opens again in the editor. */
+    private fun restoreUnsaved(session: Session) {
+        // Newest first. Another vault's cannot be opened here: they stay for their vault, and
+        // nothing shows. Older ones of this vault wait for its next unlock.
+        val (sealed, bytes) = repo.sealedDrafts().asReversed().firstNotNullOfOrNull { s ->
+            runCatching { session.openDraft(s) }.getOrNull()?.let { s to it }
+        } ?: return
+        repo.dropSealed(sealed)
+        try {
+            val d = UnsavedDraft.decode(bytes) ?: return
+            val stored = d.entryId?.let { runCatching { session.entry(it) }.getOrNull() }
+            // It burnt meanwhile (its time came, or it was read): its text must not come back
+            // as a new entry. Nor once its time has passed, whatever happened to the entry.
+            val burning = d.burnOnRead || d.burnAtMs != null
+            if (burning && (stored == null || d.burnAtMs?.let { it <= System.currentTimeMillis() } == true)) return
+            val draft = if (stored != null) {
+                d.copy(
+                    savedTitle = stored.title, savedBody = stored.body, base = Meta.of(stored), attachments = stored.attachments, updatedMs = stored.updatedMs,
+                    readOnly = stored.readOnly, burnAtMs = stored.burnAtMs, burnOnRead = stored.burnOnRead,
+                )
+            } else {
+                d.copy(entryId = null, savedTitle = "", savedBody = "", base = Meta())
+            }
+            _ui.update { it.copy(screen = Screen.Editor(draft), info = R.string.unsaved_restored) }
+        } finally {
+            bytes.fill(0)
+        }
     }
 
     private fun fail(@StringRes message: Int, arg: String? = null) = _ui.update { it.copy(error = message, info = null, messageArg = arg) }
@@ -1309,6 +1760,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private const val EMBED_SIDE = 1440
         const val SYNC_EVERY_MS = 15 * 60_000L
         const val AUTOSAVE_MS = 120_000L
+        const val BURN_CHECK_MS = 20_000L
     }
 
     private fun work(block: () -> Unit) {
@@ -1316,6 +1768,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 block()
+            } catch (e: CoreException.TooLarge) {
+                fail(R.string.entry_too_large)
+            } catch (e: CoreException.ReadOnly) {
+                fail(R.string.entry_read_only)
             } catch (e: Exception) {
                 fail(R.string.error_generic)
             } finally {

@@ -14,6 +14,9 @@ class AppSettings(context: Context) {
     /** Order of notes and to-dos; the diary is always by date. Pinned notes come first. */
     enum class SortOrder { UPDATED, CREATED, TITLE }
 
+    /** How the to-do section shows its tasks. */
+    enum class TodoView { LIST, TODAY, CALENDAR, BOARD }
+
     data class Values(
         val theme: ThemeMode = ThemeMode.SYSTEM,
         val sort: SortOrder = SortOrder.UPDATED,
@@ -36,6 +39,11 @@ class AppSettings(context: Context) {
         val swipeSections: Boolean = true,
         /** The diary shows a month calendar instead of the timeline. */
         val diaryCalendar: Boolean = false,
+        val todoView: TodoView = TodoView.LIST,
+        /** Shaking the phone locks the vault at once (while the app is open). */
+        val shakeLock: Boolean = false,
+        /** Volume down pressed twice quickly locks the vault at once (while the app is open). */
+        val volumeLock: Boolean = false,
         /**
          * The document this phone syncs the container with (spec §7.3), granted through the
          * system file picker. Per device, like the grant itself, and not in any vault: the
@@ -62,6 +70,9 @@ class AppSettings(context: Context) {
             allowScreenshots = prefs.getBoolean(SCREENSHOTS, false),
             swipeSections = prefs.getBoolean(SWIPE, true),
             diaryCalendar = prefs.getBoolean(DIARY_CALENDAR, false),
+            todoView = runCatching { TodoView.valueOf(prefs.getString(TODO_VIEW, null) ?: "") }.getOrDefault(TodoView.LIST),
+            shakeLock = prefs.getBoolean(SHAKE_LOCK, false),
+            volumeLock = prefs.getBoolean(VOLUME_LOCK, false),
             syncUri = prefs.getString(SYNC_URI, null),
             syncName = prefs.getString(SYNC_NAME, null),
         ),
@@ -82,6 +93,9 @@ class AppSettings(context: Context) {
             .putBoolean(SCREENSHOTS, v.allowScreenshots)
             .putBoolean(SWIPE, v.swipeSections)
             .putBoolean(DIARY_CALENDAR, v.diaryCalendar)
+            .putString(TODO_VIEW, v.todoView.name)
+            .putBoolean(SHAKE_LOCK, v.shakeLock)
+            .putBoolean(VOLUME_LOCK, v.volumeLock)
             .putString(SYNC_URI, v.syncUri)
             .putString(SYNC_NAME, v.syncName)
             .apply()
@@ -104,6 +118,9 @@ class AppSettings(context: Context) {
         private const val SCREENSHOTS = "allow_screenshots"
         private const val SWIPE = "swipe_sections"
         private const val DIARY_CALENDAR = "diary_calendar"
+        private const val TODO_VIEW = "todo_view"
+        private const val SHAKE_LOCK = "shake_lock"
+        private const val VOLUME_LOCK = "volume_lock"
         private const val SYNC_URI = "sync_uri"
         private const val SYNC_NAME = "sync_name"
     }

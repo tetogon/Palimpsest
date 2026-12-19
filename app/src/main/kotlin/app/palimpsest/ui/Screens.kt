@@ -94,6 +94,16 @@ import app.palimpsest.R
 @Composable
 fun AppRoot(vm: AppViewModel = viewModel()) {
     val ui by vm.ui.collectAsStateWithLifecycle()
+    // Messages for the screens without a place of their own (settings and unlock have one).
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val quiet = ui.screen is Screen.EntryList || ui.screen is Screen.Editor || ui.screen is Screen.Trash || ui.screen is Screen.Graph
+    val message = (ui.info ?: ui.error).takeIf { quiet }
+    androidx.compose.runtime.LaunchedEffect(message, ui.messageArg) {
+        if (message != null) {
+            android.widget.Toast.makeText(context, context.getString(message, *listOfNotNull(ui.messageArg).toTypedArray()), android.widget.Toast.LENGTH_LONG).show()
+            vm.clearMessages()
+        }
+    }
     // Every screen paints the themed background itself: no grey window behind black text.
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         when (val screen = ui.screen) {
@@ -208,8 +218,9 @@ private fun UnlockScreen(
     var password by remember { mutableStateOf("") }
     // Kept after a wrong attempt, so a mistyped password does not mean picking the file again.
     var keyfile by remember { mutableStateOf<Keyfile?>(null) }
+    var reading by remember { mutableStateOf(false) }
     val submit: () -> Unit = {
-        if (!busy && password.isNotEmpty()) {
+        if (!busy && !reading && password.isNotEmpty()) {
             onUnlock(password, keyfile?.digest)
             password = ""
         }
@@ -227,13 +238,13 @@ private fun UnlockScreen(
             )
             Spacer(Modifier.height(20.dp))
             PasswordBox(password, { password = it }, R.string.password, onDone = submit)
-            KeyfileRow(keyfile, { keyfile = it }, enabled = !busy)
+            KeyfileRow(keyfile, { keyfile = it }, enabled = !busy, onBusy = { reading = it })
             ErrorText(error)
             Spacer(Modifier.height(4.dp))
             if (busy) {
                 Box(Modifier.height(56.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             } else {
-                BigButton(R.string.unlock, submit, enabled = password.isNotEmpty())
+                BigButton(R.string.unlock, submit, enabled = password.isNotEmpty() && !reading)
             }
             TextButton(onClick = onCreate, enabled = !busy) {
                 Text(stringResource(R.string.new_vault), style = MaterialTheme.typography.titleSmall)
@@ -268,6 +279,7 @@ private fun CreateVaultScreen(
     var password by remember { mutableStateOf("") }
     var repeat by remember { mutableStateOf("") }
     var keyfile by remember { mutableStateOf<Keyfile?>(null) }
+    var reading by remember { mutableStateOf(false) }
     Box(Modifier.fillMaxSize()) {
         FormPage {
             Emblem()
@@ -290,7 +302,7 @@ private fun CreateVaultScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            KeyfileRow(keyfile, { keyfile = it }, canCreate = true, enabled = !busy)
+            KeyfileRow(keyfile, { keyfile = it }, canCreate = true, enabled = !busy, onBusy = { reading = it })
             if (keyfile != null) {
                 Text(
                     stringResource(R.string.keyfile_note),
@@ -303,7 +315,7 @@ private fun CreateVaultScreen(
             if (busy) {
                 Box(Modifier.height(56.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             } else {
-                BigButton(R.string.create, { onCreate(password, repeat, keyfile?.digest) }, enabled = password.isNotEmpty())
+                BigButton(R.string.create, { if (!reading) onCreate(password, repeat, keyfile?.digest) }, enabled = password.isNotEmpty() && !reading)
             }
         }
         IconButton(onClick = onBack, modifier = Modifier.systemBarsPadding().padding(8.dp)) {
@@ -408,6 +420,12 @@ private fun SettingsScreen(ui: UiState, withVault: Boolean, vm: AppViewModel, on
                 ValueRow(null, R.string.lock_idle, idleLabel(values.idleLockMinutes)) { dialog = SettingsDialog.IDLE }
                 ValueRow(null, R.string.lock_background, backgroundLabel(values.backgroundLockSeconds)) {
                     dialog = SettingsDialog.BACKGROUND
+                }
+                SwitchRow(null, R.string.lock_shake, R.string.lock_shake_hint, values.shakeLock) {
+                    change(values.copy(shakeLock = it))
+                }
+                SwitchRow(null, R.string.lock_volume, R.string.lock_volume_hint, values.volumeLock) {
+                    change(values.copy(volumeLock = it))
                 }
             }
 
@@ -761,23 +779,25 @@ private fun ChangePasswordDialog(onSubmit: (String, ByteArray?, String, String, 
     var new by remember { mutableStateOf("") }
     var repeat by remember { mutableStateOf("") }
     var newKey by remember { mutableStateOf<Keyfile?>(null) }
+    var readingOld by remember { mutableStateOf(false) }
+    var readingNew by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.change_password)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 PasswordBox(old, { old = it }, R.string.current_password)
-                KeyfileRow(oldKey, { oldKey = it })
+                KeyfileRow(oldKey, { oldKey = it }, onBusy = { readingOld = it })
                 PasswordBox(new, { new = it }, R.string.new_password)
                 PasswordStrengthMeter(new)
                 PasswordBox(repeat, { repeat = it }, R.string.repeat_password)
-                KeyfileRow(newKey, { newKey = it }, canCreate = true)
+                KeyfileRow(newKey, { newKey = it }, canCreate = true, onBusy = { readingNew = it })
                 Text(stringResource(R.string.keyfile_change_note), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(stringResource(R.string.password_change_note), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSubmit(old, oldKey?.digest, new, repeat, newKey?.digest) }, enabled = old.isNotEmpty() && new.isNotEmpty()) {
+            TextButton(onClick = { onSubmit(old, oldKey?.digest, new, repeat, newKey?.digest) }, enabled = old.isNotEmpty() && new.isNotEmpty() && !readingOld && !readingNew) {
                 Text(stringResource(R.string.change_password))
             }
         },
@@ -796,6 +816,7 @@ private fun ImportDialog(
 ) {
     var password by remember { mutableStateOf("") }
     var keyfile by remember { mutableStateOf<Keyfile?>(null) }
+    var reading by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = { Icon(icon, null) },
@@ -803,12 +824,12 @@ private fun ImportDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 PasswordBox(password, { password = it }, R.string.password)
-                KeyfileRow(keyfile, { keyfile = it })
+                KeyfileRow(keyfile, { keyfile = it }, onBusy = { reading = it })
                 Text(stringResource(hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSubmit(password, keyfile?.digest) }, enabled = password.isNotEmpty()) { Text(stringResource(button)) }
+            TextButton(onClick = { onSubmit(password, keyfile?.digest) }, enabled = password.isNotEmpty() && !reading) { Text(stringResource(button)) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
     )
@@ -841,6 +862,7 @@ private fun ExportDialog(onSubmit: (String, String) -> Unit, onDismiss: () -> Un
 private fun WipeDialog(armed: Boolean, onArm: (String, ByteArray?) -> Unit, onDisarm: () -> Unit, onDismiss: () -> Unit) {
     var target by remember { mutableStateOf("") }
     var keyfile by remember { mutableStateOf<Keyfile?>(null) }
+    var reading by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = { Icon(Icons.Filled.Warning, null) },
@@ -852,7 +874,7 @@ private fun WipeDialog(armed: Boolean, onArm: (String, ByteArray?) -> Unit, onDi
                     Text(stringResource(R.string.wipe_is_armed), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.titleSmall)
                 } else {
                     PasswordBox(target, { target = it }, R.string.wipe_target_password)
-                    KeyfileRow(keyfile, { keyfile = it })
+                    KeyfileRow(keyfile, { keyfile = it }, onBusy = { reading = it })
                 }
             }
         },
@@ -860,7 +882,7 @@ private fun WipeDialog(armed: Boolean, onArm: (String, ByteArray?) -> Unit, onDi
             if (armed) {
                 TextButton(onClick = onDisarm) { Text(stringResource(R.string.wipe_disarm)) }
             } else {
-                TextButton(onClick = { onArm(target, keyfile?.digest) }, enabled = target.isNotEmpty()) {
+                TextButton(onClick = { onArm(target, keyfile?.digest) }, enabled = target.isNotEmpty() && !reading) {
                     Text(stringResource(R.string.wipe_arm), color = MaterialTheme.colorScheme.error)
                 }
             }

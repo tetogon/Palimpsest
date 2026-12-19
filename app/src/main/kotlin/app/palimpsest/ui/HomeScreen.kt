@@ -164,6 +164,7 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
     val snackbar = remember { SnackbarHostState() }
     val context = LocalContext.current
     var calendarDay by remember { mutableStateOf(java.time.LocalDate.now()) }
+    var taskDay by remember { mutableStateOf(java.time.LocalDate.now()) }
     // The tag list stays folded away until the tag button opens it.
     var tagsOpen by remember { mutableStateOf(false) }
     var editTag by remember { mutableStateOf<app.palimpsest.ffi.TagCount?>(null) }
@@ -185,7 +186,11 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
     drag.onHover = { homeHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
     val dropped: (Carried, String) -> Unit = { c, target ->
         val folder = target.takeIf { it != TOP_LEVEL }
-        when (c) {
+        if (target.startsWith(COLUMN_TARGET)) {
+            val column = TaskColumn.valueOf(target.removePrefix(COLUMN_TARGET))
+            if (c is Carried.Notes) c.ids.forEach { vm.moveTask(it, column) }
+            vm.clearSelection()
+        } else when (c) {
             is Carried.Notes -> vm.moveNotes(c.ids, folder)
             is Carried.FolderItem -> vm.moveFolder(c.id, folder)
         }
@@ -237,7 +242,12 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
         },
         bottomBar = {
             if (quickTask && ui.section == EntryKind.TODO) {
-                QuickTaskBar(onAdd = vm::quickAddTodo, onClose = { quickTask = false })
+                val due = when (ui.appSettings.todoView) {
+                    AppSettings.TodoView.TODAY -> today()
+                    AppSettings.TodoView.CALENDAR -> taskDay.toEpochDay().toInt()
+                    else -> null
+                }
+                QuickTaskBar(onAdd = { vm.quickAddTodo(it, due) }, onClose = { quickTask = false })
             } else NavigationBar {
                 for (s in SECTIONS) {
                     NavigationBarItem(
@@ -326,6 +336,7 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
                         FolderPath(ui.folders.path(ui.folderFilter), vm::setFolderFilter)
                     }
                     val calendar = kind == EntryKind.DIARY && ui.appSettings.diaryCalendar
+                    if (kind == EntryKind.TODO) TodoViewChips(ui.appSettings.todoView, vm::setTodoView)
                     if (kind == EntryKind.DIARY) {
                         Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Chip(stringResource(R.string.diary_timeline), !calendar, icon = SortIcon, onClick = { vm.setDiaryCalendar(false) })
@@ -347,7 +358,16 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
                             )
                             calendar -> DiaryCalendar(pageItems, picker, calendarDay, { calendarDay = it }, onWrite = { vm.newEntry(EntryKind.DIARY, it) })
                             kind == EntryKind.DIARY -> DiaryTimeline(pageItems, picker)
-                            else -> TodoList(pageItems, picker, vm::setDone, follow = quickTask)
+                            ui.query.isNotBlank() -> TodoList(pageItems, picker, vm::setDone, follow = quickTask)
+                            else -> when (ui.appSettings.todoView) {
+                                AppSettings.TodoView.LIST -> TodoList(pageItems, picker, vm::setDone, follow = quickTask)
+                                AppSettings.TodoView.TODAY -> TodayTasks(pageItems, picker, vm::setDone)
+                                AppSettings.TodoView.CALENDAR -> TaskCalendar(
+                                    pageItems, picker, taskDay, { taskDay = it }, vm::setDone,
+                                    onAdd = { vm.newTask(it.toEpochDay().toInt()) },
+                                )
+                                AppSettings.TodoView.BOARD -> TaskBoard(pageItems, picker, drag, dropped)
+                            }
                         }
                     }
                 }
@@ -774,7 +794,7 @@ private fun FolderCard(
 /** [onClick] null: the chip only draws, its parent handles touches (dragging folders). */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Chip(
+internal fun Chip(
     label: String,
     selected: Boolean,
     icon: ImageVector? = null,
@@ -946,6 +966,7 @@ private fun NoteCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
                         modifier = Modifier.weight(1f),
                     )
+                    EntryFlags(e, Modifier.padding(end = 6.dp))
                     val voices = e.attachments.count { it.isAudio }
                     val photos = e.attachments.count { it.isImage }
                     if (photos > 1) MediaBadge(ImageIcon, photos)
@@ -1144,6 +1165,7 @@ internal fun DiaryRow(e: EntrySummary, picker: Picker) {
                 if (rest.isNotBlank()) {
                     PreviewText(rest, MaterialTheme.typography.bodyMedium, MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3)
                 }
+                EntryFlags(e, Modifier.padding(top = 4.dp))
             }
             if (picked) PickedBadge()
         }
@@ -1254,7 +1276,7 @@ private fun QuickTaskBar(onAdd: (String) -> Unit, onClose: () -> Unit) {
 }
 
 @Composable
-private fun TodoRow(e: EntrySummary, picker: Picker, onSetDone: (String, Boolean) -> Unit) {
+internal fun TodoRow(e: EntrySummary, picker: Picker, onSetDone: (String, Boolean) -> Unit) {
     val picked = picker.isPicked(e.entryId)
     val shape = RoundedCornerShape(12.dp)
     Surface(
@@ -1276,8 +1298,22 @@ private fun TodoRow(e: EntrySummary, picker: Picker, onSetDone: (String, Boolean
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (e.preview.isNotBlank()) {
+                if (e.preview.isNotBlank() && e.checksTotal == 0u) {
                     PreviewText(e.preview.lineSequence().first(), MaterialTheme.typography.bodySmall, MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                }
+                if (e.checksTotal > 0u || (e.doing && !e.done) || e.readOnly || e.burnAtMs != null || e.burnOnRead) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
+                        TaskProgress(e.checksDone, e.checksTotal, Modifier.padding(end = 10.dp))
+                        if (e.doing && !e.done) {
+                            Text(
+                                stringResource(R.string.board_doing),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.padding(end = 10.dp),
+                            )
+                        }
+                        EntryFlags(e)
+                    }
                 }
                 val due = e.dueDate
                 if (due != null && !e.done) {

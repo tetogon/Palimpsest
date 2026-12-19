@@ -71,6 +71,76 @@ pub struct EntrySummary {
     pub repeat: Option<Repeat>,
     /// Only in search results: the body around a match the title and preview do not show.
     pub snippet: Option<Snippet>,
+    pub read_only: bool,
+    /// Deleted for good once this unix time in ms has passed (see [Session::burn_due]).
+    pub burn_at_ms: Option<i64>,
+    /// Deleted for good when next opened (see [Session::burn]).
+    pub burn_on_read: bool,
+    /// To-dos: in progress.
+    pub doing: bool,
+    /// Task boxes (`- [ ]`, `- [x]`) in the body: ticked, and all.
+    pub checks_done: u32,
+    pub checks_total: u32,
+}
+
+/// An earlier version of an entry's text still in the log (spec §8.2: until it is purged).
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Revision {
+    pub revision_id: String,
+    /// When it was written.
+    pub updated_ms: i64,
+    pub title: String,
+    pub body: String,
+}
+
+/// Ticked and all task boxes of `body`: list lines `- [ ]` / `- [x]` (also `*`, `+`, `1.`),
+/// in quotes too, outside code fences.
+pub(crate) fn checks(body: &str) -> (u32, u32) {
+    let (mut done, mut all) = (0, 0);
+    let mut fence = false;
+    for line in body.lines() {
+        let mut l = line.trim_start();
+        if l.starts_with("```") {
+            fence = !fence;
+            continue;
+        }
+        if fence {
+            continue;
+        }
+        while let Some(rest) = l.strip_prefix('>') {
+            l = rest.trim_start();
+        }
+        let rest = if let Some(r) = l.strip_prefix(['-', '*', '+']) {
+            r
+        } else {
+            let digits = l.chars().take_while(char::is_ascii_digit).count();
+            if digits == 0 || digits > 9 {
+                continue;
+            }
+            match l[digits..].strip_prefix(['.', ')']) {
+                Some(r) => r,
+                None => continue,
+            }
+        };
+        let Some(rest) = rest.strip_prefix([' ', '\t']) else { continue };
+        let rest = rest.trim_start();
+        let mark = match rest.as_bytes() {
+            [b'[', m, b']', ..] => *m,
+            _ => continue,
+        };
+        if !matches!(rest.as_bytes().get(3), None | Some(b' ') | Some(b'\t')) {
+            continue;
+        }
+        match mark {
+            b' ' => all += 1,
+            b'x' | b'X' => {
+                all += 1;
+                done += 1;
+            }
+            _ => {}
+        }
+    }
+    (done, all)
 }
 
 /// A Markdown link `[text](note:<id>)` or `[text](folder:<id>)` from an entry or a folder
@@ -222,6 +292,10 @@ pub struct EntryDetail {
     pub repeat: Option<Repeat>,
     /// Body of a concurrent version, offered for merging (spec §7.1).
     pub conflict_body: Option<String>,
+    pub read_only: bool,
+    pub burn_at_ms: Option<i64>,
+    pub burn_on_read: bool,
+    pub doing: bool,
 }
 
 #[derive(uniffi::Record, Clone, Debug, PartialEq)]
@@ -308,6 +382,22 @@ fn due_of(p: &PutOp) -> Option<u32> {
 /// The rule only counts with a due date to count from.
 fn repeat_of(p: &PutOp) -> Option<Repeat> {
     due_of(p).and(attr(p, T_REPEAT)).and_then(Repeat::decode)
+}
+
+fn flag(p: &PutOp, tag: u8) -> bool {
+    attr(p, tag) == Some(&[1])
+}
+
+/// Text and attachments of a read-only entry are not changed (its other settings may be).
+fn writable(p: &PutOp) -> Result<()> {
+    if flag(p, T_READ_ONLY) {
+        return Err(CoreError::ReadOnly);
+    }
+    Ok(())
+}
+
+fn burn_at(p: &PutOp) -> Option<u64> {
+    attr(p, T_BURN_AT).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes)
 }
 
 fn color_of(p: &PutOp) -> i32 {
@@ -547,6 +637,26 @@ impl Inner {
         self.keys.as_ref().ok_or(CoreError::Locked)
     }
 
+    /// For [Session::seal_draft]: its own subkey of the vault key, used for nothing else.
+    fn draft_key(&self) -> Result<Key> {
+        Ok(crypto::kdf(self.v.as_ref().ok_or(CoreError::Locked)?, 1, b"plmp1-dr"))
+    }
+
+    /// The KEYWRAPs the vault of key `v` has revoked, read from its blocks without loading it.
+    pub fn revoked_keywraps(heap: &Heap, cipher: &BlockCipher, v: &Key, nonces: &[Nonce]) -> Result<HashSet<Id>> {
+        let keys = VaultKeys::derive(v);
+        let meta: Vec<u32> = (0..nonces.len() as u32).filter(|&i| locator::matches(&keys.meta_loc, &nonces[i as usize])).collect();
+        let mut assembler = Assembler::default();
+        heap.read_blocks(&meta, |i, block| {
+            if let Some(frame) = cipher.open(&keys.enc, &block).and_then(|pt| Frame::decode(&pt)) {
+                if frame.kind == Kind::Op {
+                    assembler.add(frame, i);
+                }
+            }
+        })?;
+        Ok(assembler.complete().into_iter().filter_map(|obj| RevokeOp::decode(obj.object_id, &obj.data)).map(|r| r.keywrap_id).collect())
+    }
+
     pub fn load(heap: &Heap, cipher: &BlockCipher, vault_id: Id, keywrap_index: u32, v: Key, nonces: &[Nonce]) -> Result<Inner> {
         let keys = VaultKeys::derive(&v);
 
@@ -685,10 +795,26 @@ impl Inner {
     /// Like [Inner::commit_batch], plus ready-sealed BLOB blocks in the same append.
     fn commit_with_blobs(&mut self, heap: &Heap, cipher: &BlockCipher, ops: Vec<Op>, blobs: Vec<(Nonce, Vec<u8>)>) -> Result<()> {
         let keys = self.keys()?;
+        // A field past the TLV limit cannot even be encoded (spec §6.3).
+        for op in &ops {
+            let Op::Put(p) = op else { continue };
+            let fields = [p.title.len(), p.body.len(), p.supersedes.len() * 16]
+                .into_iter()
+                .chain(p.tags.iter().map(|t| t.len()))
+                .chain(p.unknown.iter().map(|f| f.value.len()));
+            if let Some(n) = fields.filter(|&n| n > crate::tlv::MAX_LEN).max() {
+                return Err(CoreError::TooLarge(n as u64));
+            }
+        }
+        let encoded: Vec<Zeroizing<Vec<u8>>> = ops.iter().map(|op| Zeroizing::new(op.encode())).collect();
+        // Checked before anything is sealed: past the limit is an error, not a panic that
+        // would poison the session's lock.
+        if let Some(big) = encoded.iter().find(|e| Frame::part_count(e.len()) > MAX_OP_PARTS) {
+            return Err(CoreError::TooLarge(big.len() as u64));
+        }
         let mut data = Vec::new();
         let mut spans = Vec::with_capacity(ops.len());
-        for op in &ops {
-            let encoded = Zeroizing::new(op.encode());
+        for (op, encoded) in ops.iter().zip(&encoded) {
             let start = data.len();
             for f in Frame::split(Kind::Op, op.op_id(), &encoded) {
                 data.push(cipher.seal(&keys.enc, &locator::nonce(&keys.meta_loc), &f.encode()));
@@ -771,6 +897,9 @@ impl Inner {
 
     /// Seals `data` as the BLOB `seed` (spec §6.4), ready for [Inner::commit_with_blobs].
     fn seal_blob(&mut self, cipher: &BlockCipher, seed: Id, data: &[u8]) -> Result<Vec<(Nonce, Vec<u8>)>> {
+        if Frame::part_count(data.len()) > MAX_BLOB_PARTS {
+            return Err(CoreError::TooLarge(data.len() as u64));
+        }
         let frames = Frame::split(Kind::Blob, seed, data);
         let nonces = self.part_nonces(&seed, frames.len() as u32)?;
         let keys = self.keys()?;
@@ -798,6 +927,7 @@ impl Inner {
             return Err(CoreError::Invalid("attachment is empty or too large".into()));
         }
         let prev = self.put_head(&entry_id).cloned().ok_or_else(|| CoreError::Invalid("no such entry".into()))?;
+        writable(&prev)?;
         let seed = random_id();
         let mut blobs = self.seal_blob(cipher, seed, data)?;
         let thumb = match thumbnail {
@@ -831,6 +961,7 @@ impl Inner {
     pub fn reorder_attachments(&mut self, heap: &Heap, cipher: &BlockCipher, entry_id: Id, seeds: &[Id]) -> Result<()> {
         self.keys()?;
         let prev = self.put_head(&entry_id).cloned().ok_or_else(|| CoreError::Invalid("no such entry".into()))?;
+        writable(&prev)?;
         let (mut atts, others): (Vec<Field>, Vec<Field>) = prev.unknown.iter().cloned().partition(|f| f.tag == T_ATTACHMENT);
         let rank = |f: &Field| {
             AttachmentRef::decode(&f.value).and_then(|r| seeds.iter().position(|s| *s == r.seed)).unwrap_or(usize::MAX)
@@ -848,6 +979,7 @@ impl Inner {
     pub fn remove_attachment(&mut self, heap: &Heap, cipher: &BlockCipher, entry_id: Id, seed: Id) -> Result<()> {
         self.keys()?;
         let prev = self.put_head(&entry_id).cloned().ok_or_else(|| CoreError::Invalid("no such entry".into()))?;
+        writable(&prev)?;
         let unknown: Vec<Field> = prev
             .unknown
             .iter()
@@ -894,7 +1026,7 @@ impl Inner {
     fn recompute(&mut self, heap: &Heap, cipher: &BlockCipher) -> Result<()> {
         self.state = State::compute(&self.ops);
         self.merged = self.merge_concurrent();
-        self.purge_dead(heap, cipher, false).map(|_| ())
+        self.purge_dead(heap, cipher, false, &HashSet::new()).map(|_| ())
     }
 
     pub fn purge_mode(&self) -> PurgeMode {
@@ -946,9 +1078,27 @@ impl Inner {
     /// with a copy that still has them then finds them here already and does not bring them
     /// back. Blocks born after the latest copy left the device are erased at once even in
     /// manual mode: no copy anywhere has them. Returns blocks erased.
-    fn purge_dead(&mut self, heap: &Heap, cipher: &BlockCipher, everything: bool) -> Result<u32> {
+    /// The revisions and attachments of the entries in `burn` go whatever the mode.
+    fn purge_dead(&mut self, heap: &Heap, cipher: &BlockCipher, everything: bool, burn: &HashSet<Id>) -> Result<u32> {
         let copies = heap.copies();
-        let dead: Vec<Id> = self.state.dead.iter().filter(|id| everything || !self.deferred(id, copies)).copied().collect();
+        let burnt = |o: Option<&Op>| o.is_some_and(|o| burn.contains(&o.entry_id()));
+        let mut burn_blobs = HashSet::new();
+        for o in self.ops.values().filter(|o| burn.contains(&o.entry_id())).cloned().collect::<Vec<_>>() {
+            if let Op::Put(p) = o {
+                for r in attachment::refs(&p.unknown) {
+                    for (seed, parts) in r.blobs() {
+                        burn_blobs.extend(self.part_nonces(&seed, parts)?);
+                    }
+                }
+            }
+        }
+        let dead: Vec<Id> = self
+            .state
+            .dead
+            .iter()
+            .filter(|id| everything || burnt(self.ops.get(*id)) || !self.deferred(id, copies))
+            .copied()
+            .collect();
         let mut targets: Vec<u32> = Vec::new();
         for id in &dead {
             if let Some(blocks) = self.op_blocks.remove(id) {
@@ -973,7 +1123,9 @@ impl Inner {
         let orphans: Vec<(Nonce, u32)> = self
             .blob_blocks
             .iter()
-            .filter(|(n, at)| !referenced.contains(*n) && (everything || !manual || self.born_blocks.get(*at) == Some(&copies)))
+            .filter(|(n, at)| {
+                !referenced.contains(*n) && (everything || !manual || burn_blobs.contains(*n) || self.born_blocks.get(*at) == Some(&copies))
+            })
             .map(|(n, at)| (*n, *at))
             .collect();
         let pad_loc = &self.keys.as_ref().ok_or(CoreError::Locked)?.pad_loc;
@@ -996,7 +1148,7 @@ impl Inner {
 
     pub fn purge_now(&mut self, heap: &Heap, cipher: &BlockCipher) -> Result<u32> {
         self.keys()?;
-        self.purge_dead(heap, cipher, true)
+        self.purge_dead(heap, cipher, true, &HashSet::new())
     }
 
     pub fn set_purge_mode(&mut self, heap: &Heap, cipher: &BlockCipher, mode: PurgeMode) -> Result<()> {
@@ -1024,6 +1176,9 @@ impl Inner {
         self.keys()?;
         let id = entry_id.unwrap_or_else(random_id);
         let prev = self.put_head(&id).cloned();
+        if let Some(p) = prev.as_ref().filter(|p| p.title != title || p.body != body) {
+            writable(p)?;
+        }
         let unknown = match &prev {
             Some(p) => p.unknown.clone(),
             None => with_attr(&[], T_FOLDER, folder.map(|f| f.to_vec())),
@@ -1047,8 +1202,22 @@ impl Inner {
         self.commit(heap, cipher, op)
     }
 
+    /// Ticking off also takes the to-do out of progress.
     pub fn set_done(&mut self, heap: &Heap, cipher: &BlockCipher, entry_id: Id, done: bool) -> Result<()> {
-        self.set_attr_many(heap, cipher, &[entry_id], T_DONE, done.then(|| vec![1])).map(|_| ())
+        let mut changes = vec![(T_DONE, done.then(|| vec![1]))];
+        if done {
+            changes.push((T_DOING, None));
+        }
+        self.set_attrs_many(heap, cipher, &[entry_id], &changes).map(|_| ())
+    }
+
+    /// Into or out of progress; into progress also unticks it.
+    pub fn set_doing(&mut self, heap: &Heap, cipher: &BlockCipher, ids: &[Id], doing: bool) -> Result<u32> {
+        let mut changes = vec![(T_DOING, doing.then(|| vec![1]))];
+        if doing {
+            changes.push((T_DONE, None));
+        }
+        self.set_attrs_many(heap, cipher, ids, &changes)
     }
 
     /// Ticks a to-do off. One that repeats stays open and moves to its next date instead,
@@ -1060,7 +1229,7 @@ impl Inner {
             return Ok(None);
         };
         let next = rule.next(due, today);
-        let unknown = with_attr(&with_attr(&p.unknown, T_DONE, None), T_DUE, Some(next.to_le_bytes().to_vec()));
+        let unknown = with_attr(&with_attr(&with_attr(&p.unknown, T_DONE, None), T_DOING, None), T_DUE, Some(next.to_le_bytes().to_vec()));
         let op = self.revision(entry_id, Some(&p), p.entry_type, p.title.clone(), p.body.clone(), unknown);
         self.commit(heap, cipher, op)?;
         Ok(Some(next))
@@ -1090,8 +1259,11 @@ impl Inner {
     }
 
     /// The next revision of `id`, not yet committed. Batch callers collect several.
+    /// It replaces every version of the entry, so the text of concurrent ones comes along
+    /// (see [Inner::carry_concurrent]).
     fn revision(&mut self, id: Id, prev: Option<&PutOp>, entry_type: u8, title: String, body: String, unknown: Vec<Field>) -> Op {
         let entry_type = prev.map(|p| p.entry_type).unwrap_or(entry_type);
+        let body = if entry_type == ENTRY_SETTINGS { body } else { self.carry_concurrent(&id, body) };
         let diary_date = match prev {
             Some(p) => p.diary_date,
             None if entry_type == ENTRY_DIARY => Some((now_ms() / 86_400_000) as u32),
@@ -1111,6 +1283,44 @@ impl Inner {
             tags: prev.map(|p| p.tags.clone()).unwrap_or_default(),
             unknown,
         })
+    }
+
+    /// `body` for a revision that replaces concurrent versions (spec §7.1), with the text of
+    /// each other version that changed since the latest common ancestor still in the log and
+    /// is not in `body` already added at its end, after a separator line: an edit made apart
+    /// on another phone is never dropped unseen, whatever writes next (an edit, a pin, a move).
+    /// When only the other side changed the text and `body` is still the shown one, the
+    /// other's text simply replaces it.
+    fn carry_concurrent(&self, id: &Id, body: String) -> String {
+        let Some(heads) = self.state.entries.get(id) else { return body };
+        let Some(Op::Put(head)) = self.ops.get(&heads.head) else { return body };
+        let mut out = body;
+        for o in &heads.others {
+            let Some(Op::Put(other)) = self.ops.get(o) else { continue };
+            let base = head
+                .supersedes
+                .intersection(&other.supersedes)
+                .filter_map(|b| match self.ops.get(b) {
+                    Some(Op::Put(p)) => Some(p),
+                    _ => None,
+                })
+                .max_by_key(|p| (p.hlc, p.session_id));
+            let changed_title = other.title != head.title && !other.title.trim().is_empty() && base.map_or(true, |b| b.title != other.title);
+            let changed_body = other.body != head.body && base.map_or(true, |b| b.body != other.body);
+            if !changed_title && !changed_body {
+                continue;
+            }
+            if changed_body && !changed_title && out == head.body && base.is_some_and(|b| b.body == head.body) {
+                out = other.body.clone();
+                continue;
+            }
+            let text = if changed_title { format!("{}\n\n{}", other.title, other.body) } else { other.body.clone() };
+            if text.trim().is_empty() || out.contains(text.as_str()) || (!changed_title && out.contains(other.body.as_str())) {
+                continue;
+            }
+            out = if out.trim().is_empty() { text } else { format!("{}\n\n———\n\n{}", out.trim_end(), text) };
+        }
+        out
     }
 
     fn delete_op(&mut self, id: Id) -> Op {
@@ -1135,13 +1345,18 @@ impl Inner {
     /// Sets (or removes, with None) one attribute on many entries in one commit.
     /// Entries that already have that value are left alone. Returns how many changed.
     pub fn set_attr_many(&mut self, heap: &Heap, cipher: &BlockCipher, ids: &[Id], tag: u8, value: Option<Vec<u8>>) -> Result<u32> {
+        self.set_attrs_many(heap, cipher, ids, &[(tag, value)])
+    }
+
+    /// Several attributes at once, one revision per entry that changes.
+    pub fn set_attrs_many(&mut self, heap: &Heap, cipher: &BlockCipher, ids: &[Id], changes: &[(u8, Option<Vec<u8>>)]) -> Result<u32> {
         self.keys()?;
         let mut ops = Vec::new();
         for p in self.targets(ids) {
-            if attr(&p, tag) == value.as_deref() {
+            if changes.iter().all(|(tag, value)| attr(&p, *tag) == value.as_deref()) {
                 continue;
             }
-            let unknown = with_attr(&p.unknown, tag, value.clone());
+            let unknown = changes.iter().fold(p.unknown.clone(), |u, (tag, value)| with_attr(&u, *tag, value.clone()));
             ops.push(self.revision(p.entry_id, Some(&p), p.entry_type, p.title.clone(), p.body.clone(), unknown));
         }
         let n = ops.len() as u32;
@@ -1314,6 +1529,71 @@ impl Inner {
         self.commit(heap, cipher, Op::Delete(op))
     }
 
+    /// Deletes the entries and erases at once every revision and attachment of them, whatever
+    /// the purge mode (spec §6.3 `burn_at`, `burn_on_read`). Returns how many went.
+    pub fn burn(&mut self, heap: &Heap, cipher: &BlockCipher, ids: &[Id]) -> Result<u32> {
+        self.keys()?;
+        let ids: Vec<Id> = self.targets(ids).iter().map(|p| p.entry_id).collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let ops: Vec<Op> = ids.iter().map(|id| self.delete_op(*id)).collect();
+        let n = ops.len() as u32;
+        self.commit_batch(heap, cipher, ops)?;
+        self.purge_dead(heap, cipher, false, &ids.into_iter().collect())?;
+        Ok(n)
+    }
+
+    /// Burns every entry whose `burn_at` is not after `now`.
+    pub fn burn_due(&mut self, heap: &Heap, cipher: &BlockCipher, now: u64) -> Result<u32> {
+        let due: Vec<Id> = self.heads().into_iter().filter(|p| burn_at(p).is_some_and(|t| t <= now)).map(|p| p.entry_id).collect();
+        self.burn(heap, cipher, &due)
+    }
+
+    /// Earlier versions of the entry's text still in the log, newest first; one per text.
+    pub fn history(&self, id: &Id) -> Vec<Revision> {
+        let Some(head) = self.put_head(id) else { return Vec::new() };
+        let mut list: Vec<&PutOp> = self
+            .ops
+            .values()
+            .filter_map(|o| match o {
+                Op::Put(p) if p.entry_id == *id && p.op_id != head.op_id => Some(p),
+                _ => None,
+            })
+            .collect();
+        list.sort_by(|a, b| (b.hlc, b.session_id).cmp(&(a.hlc, a.session_id)));
+        let mut seen: Vec<(&str, &str)> = vec![(head.title.as_str(), head.body.as_str())];
+        let mut out = Vec::new();
+        for p in list {
+            if seen.contains(&(p.title.as_str(), p.body.as_str())) {
+                continue;
+            }
+            seen.push((p.title.as_str(), p.body.as_str()));
+            out.push(Revision { revision_id: hex(&p.op_id), updated_ms: (p.hlc >> 16) as i64, title: p.title.clone(), body: p.body.clone() });
+        }
+        out
+    }
+
+    /// A new revision with the text of the earlier one `rev`; everything else stays as it is.
+    pub fn restore_revision(&mut self, heap: &Heap, cipher: &BlockCipher, id: Id, rev: Id) -> Result<()> {
+        let Some(Op::Put(old)) = self.ops.get(&rev).filter(|o| o.entry_id() == id) else {
+            return Err(CoreError::Invalid("no such version".into()));
+        };
+        let (title, body) = (Zeroizing::new(old.title.clone()), Zeroizing::new(old.body.clone()));
+        let head = self.put_head(&id).cloned().ok_or_else(|| CoreError::Invalid("no such entry".into()))?;
+        writable(&head)?;
+        // The text it replaces goes into the history, as the app says, even if it was written
+        // in this session (those are otherwise erased at once): in manual mode it waits for a
+        // purge like any older version.
+        if let Some(h) = self.state.entries.get(&id) {
+            for v in std::iter::once(h.head).chain(h.others.iter().copied()) {
+                self.born.remove(&v);
+            }
+        }
+        let op = self.revision(id, Some(&head), head.entry_type, title.to_string(), body.to_string(), head.unknown.clone());
+        self.commit(heap, cipher, op)
+    }
+
     /// Reads the vault again from the file, after a merge or a sync brought in blocks from
     /// another copy (spec §7.3). The session goes on as the same session. Returns
     /// [Inner::healed]: when it is not 0, merge the same copy again.
@@ -1386,13 +1666,18 @@ impl Inner {
         }
         let n = chaff::on_session_end();
         let result = if n > 0 { append_shuffled(heap, chaff_blocks(cipher, n)).map(|_| ()) } else { Ok(()) };
+        self.wipe();
+        result
+    }
+
+    /// Keys and decrypted state forgotten, nothing written.
+    pub fn wipe(&mut self) {
         self.keys = None; // VaultKeys zeroize on drop
         self.v = None;
         self.ops.clear();
         self.op_blocks.clear();
         self.state = State::default();
         self.merged.clear();
-        result
     }
 
     /// After heap compaction: move every remembered block index to its new place.
@@ -1541,6 +1826,12 @@ impl Inner {
             due_date: due_of(p).map(|d| d as i32),
             repeat: repeat_of(p),
             snippet: None,
+            read_only: flag(p, T_READ_ONLY),
+            burn_at_ms: burn_at(p).map(|t| t as i64),
+            burn_on_read: flag(p, T_BURN_ON_READ),
+            doing: flag(p, T_DOING),
+            checks_done: checks(&p.body).0,
+            checks_total: checks(&p.body).1,
         }
     }
 
@@ -1776,6 +2067,10 @@ impl Inner {
             due_date: due_of(p).map(|d| d as i32),
             repeat: repeat_of(p),
             conflict_body,
+            read_only: flag(p, T_READ_ONLY),
+            burn_at_ms: burn_at(p).map(|t| t as i64),
+            burn_on_read: flag(p, T_BURN_ON_READ),
+            doing: flag(p, T_DOING),
         })
     }
 }
@@ -2082,6 +2377,60 @@ impl Session {
         guard(&self.inner)?.set_repeat(&heap, &self.shared.cipher, id, repeat, today)
     }
 
+    /// Opens for reading only, or for editing again.
+    pub fn set_read_only(&self, entry_ids: Vec<String>, read_only: bool) -> Result<u32> {
+        self.set_attr(entry_ids, T_READ_ONLY, read_only.then(|| vec![1]))
+    }
+
+    /// When the entry burns: at `at_ms` (unix ms), when next opened, both, or never.
+    pub fn set_burn(&self, entry_id: String, at_ms: Option<i64>, on_read: bool) -> Result<()> {
+        let id = id_arg(&entry_id)?;
+        let at = at_ms.map(|t| u64::try_from(t).map_err(|_| CoreError::Invalid(format!("time {t}")))).transpose()?;
+        let heap = guard(&self.shared.heap)?;
+        guard(&self.inner)?
+            .set_attrs_many(
+                &heap,
+                &self.shared.cipher,
+                &[id],
+                &[(T_BURN_AT, at.map(|t| t.to_le_bytes().to_vec())), (T_BURN_ON_READ, on_read.then(|| vec![1]))],
+            )
+            .map(|_| ())
+    }
+
+    /// Deletes the entries for good and erases their blocks now, in any purge mode.
+    pub fn burn(&self, entry_ids: Vec<String>) -> Result<u32> {
+        let ids = entry_ids.iter().map(|s| id_arg(s)).collect::<Result<Vec<_>>>()?;
+        let heap = guard(&self.shared.heap)?;
+        guard(&self.inner)?.burn(&heap, &self.shared.cipher, &ids)
+    }
+
+    /// Burns what is due by `now_ms` (unix ms). Returns how many entries went.
+    pub fn burn_due(&self, now_ms: i64) -> Result<u32> {
+        let heap = guard(&self.shared.heap)?;
+        guard(&self.inner)?.burn_due(&heap, &self.shared.cipher, now_ms.max(0) as u64)
+    }
+
+    /// To-dos into or out of progress.
+    pub fn set_doing(&self, entry_ids: Vec<String>, doing: bool) -> Result<u32> {
+        let ids = entry_ids.iter().map(|s| id_arg(s)).collect::<Result<Vec<_>>>()?;
+        let heap = guard(&self.shared.heap)?;
+        guard(&self.inner)?.set_doing(&heap, &self.shared.cipher, &ids, doing)
+    }
+
+    /// Earlier versions of the entry's text, newest first: those not yet purged (spec §8.2).
+    pub fn history(&self, entry_id: String) -> Result<Vec<Revision>> {
+        let inner = guard(&self.inner)?;
+        inner.keys()?;
+        Ok(inner.history(&id_arg(&entry_id)?))
+    }
+
+    /// Brings back the text of an earlier version as a new revision.
+    pub fn restore_revision(&self, entry_id: String, revision_id: String) -> Result<()> {
+        let (id, rev) = (id_arg(&entry_id)?, id_arg(&revision_id)?);
+        let heap = guard(&self.shared.heap)?;
+        guard(&self.inner)?.restore_revision(&heap, &self.shared.cipher, id, rev)
+    }
+
     pub fn delete(&self, entry_id: String) -> Result<()> {
         let id = id_arg(&entry_id)?;
         let heap = guard(&self.shared.heap)?;
@@ -2129,11 +2478,45 @@ impl Session {
     /// Session-end chaff, then key wipe. Named lock, not close: Kotlin's AutoCloseable.close
     /// already means "free the native object".
     pub fn lock(&self) -> Result<()> {
-        let heap = guard(&self.shared.heap)?;
-        guard(&self.inner)?.close(&heap, &self.shared.cipher)
+        // Heap, then inner: the order every other call takes them in. Keys go even if a lock
+        // was poisoned (a poisoned heap is not written to) or the end chaff cannot be written.
+        let heap = self.shared.heap.lock();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match heap {
+            Ok(heap) => inner.close(&heap, &self.shared.cipher),
+            Err(_) => {
+                inner.wipe();
+                Err(CoreError::Invalid("internal lock poisoned".into()))
+            }
+        }
     }
 
     pub fn is_locked(&self) -> bool {
         guard(&self.inner).map(|i| i.keys.is_none()).unwrap_or(true)
     }
+
+    /// An unsaved draft sealed under this vault's key, to wait in memory across a lock that
+    /// came while it could not be saved; [Session::open_draft] of the same vault reads it back.
+    /// Nothing goes to disk. Random nonce first, then the ciphertext.
+    pub fn seal_draft(&self, data: Vec<u8>) -> Result<Vec<u8>> {
+        let data = Zeroizing::new(data);
+        let key = guard(&self.inner)?.draft_key()?;
+        let nonce: [u8; NONCE_LEN] = crypto::random_bytes(NONCE_LEN).try_into().expect("nonce length");
+        let mut out = nonce.to_vec();
+        out.extend(crypto::seal(&key, &nonce, &data, DRAFT_AD));
+        Ok(out)
+    }
+
+    /// What [Session::seal_draft] sealed, if this vault sealed it; None otherwise.
+    pub fn open_draft(&self, sealed: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        let key = guard(&self.inner)?.draft_key()?;
+        if sealed.len() < NONCE_LEN {
+            return Ok(None);
+        }
+        let nonce: [u8; NONCE_LEN] = sealed[..NONCE_LEN].try_into().expect("nonce length");
+        Ok(crypto::open(&key, &nonce, &sealed[NONCE_LEN..], DRAFT_AD).map(|z| z.to_vec()))
+    }
 }
+
+/// Associated data of a sealed draft: never valid as a block or anything else.
+const DRAFT_AD: &[u8] = b"plmp1-draft-in-memory";

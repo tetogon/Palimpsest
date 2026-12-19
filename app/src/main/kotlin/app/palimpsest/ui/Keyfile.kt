@@ -96,22 +96,37 @@ object Keyfiles {
 
 /**
  * An optional key file under a password field: a button to pick one (and, with [canCreate],
- * to make a new one), or the picked file with a way to drop it.
+ * to make a new one), or the picked file with a way to drop it. [onBusy] tells the form while
+ * a picked file is still being read: it must not submit then, or the password would go out
+ * without the file. A file that cannot be read leaves no file picked, with an error shown.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun KeyfileRow(keyfile: Keyfile?, onChange: (Keyfile?) -> Unit, canCreate: Boolean = false, enabled: Boolean = true) {
+fun KeyfileRow(
+    keyfile: Keyfile?,
+    onChange: (Keyfile?) -> Unit,
+    canCreate: Boolean = false,
+    enabled: Boolean = true,
+    onBusy: (Boolean) -> Unit = {},
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     fun load(block: () -> Keyfile) {
         busy = true
+        onBusy(true)
         failed = false
         scope.launch {
             val k = withContext(Dispatchers.IO) { runCatching(block).getOrNull() }
             busy = false
-            if (k == null) failed = true else onChange(k)
+            if (k == null) {
+                failed = true
+                onChange(null)
+            } else {
+                onChange(k)
+            }
+            onBusy(false)
         }
     }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->

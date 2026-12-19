@@ -153,8 +153,11 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
         saving = null
         if (uri != null && a != null) vm.saveAttachment(a, uri)
     }
-    // Existing entries open for reading; new or empty ones straight into editing.
-    var editing by remember { mutableStateOf(draft.entryId == null || draft.body.isBlank()) }
+    // Existing entries open for reading; new or empty ones straight into editing. A read-only
+    // entry (or one that burnt as it opened) stays in reading until the flag is taken off.
+    val locked = draft.readOnly || draft.burnt
+    var editing by remember { mutableStateOf((draft.entryId == null || draft.body.isBlank()) && !locked) }
+    LaunchedEffect(locked) { if (locked) editing = false }
     val context = LocalContext.current
     // The colour marks the card in the list; inside, the entry keeps the plain background.
     val tint = noteColor(draft.color)
@@ -538,10 +541,14 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                     },
                     actions = {
                         if (draft.kind == EntryKind.TODO) {
-                            Checkbox(checked = draft.done, onCheckedChange = { vm.toggleDraftDone() })
+                            Checkbox(checked = draft.done, onCheckedChange = { vm.toggleDraftDone() }, enabled = !locked)
                         }
                         IconButton(onClick = { finding = !finding }) { Icon(Icons.Filled.Search, stringResource(R.string.find_in_entry)) }
-                        IconButton(onClick = { editing = !editing; selected = null }) {
+                        if (locked) {
+                            IconButton(onClick = { if (!draft.burnt) dialog = "unlock" }, enabled = !draft.burnt) {
+                                Icon(Icons.Filled.Lock, stringResource(R.string.read_only))
+                            }
+                        } else IconButton(onClick = { editing = !editing; selected = null }) {
                             if (editing) Icon(EyeIcon, stringResource(R.string.md_read)) else Icon(Icons.Filled.Edit, stringResource(R.string.md_edit))
                         }
                         var menu by remember { mutableStateOf(false) }
@@ -572,7 +579,32 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                                         onClick = { menu = false; dialog = "folder" },
                                     )
                                 }
-                                if (draft.entryId != null) {
+                                if (!draft.burnt && (draft.entryId != null || !draft.empty)) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.history)) },
+                                        leadingIcon = { Icon(RestoreIcon, null) },
+                                        onClick = { menu = false; vm.openHistory() },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(if (draft.readOnly) R.string.read_only_off else R.string.read_only_on)) },
+                                        leadingIcon = { Icon(Icons.Filled.Lock, null) },
+                                        onClick = {
+                                            menu = false
+                                            if (draft.readOnly) dialog = "unlock" else vm.setDraftReadOnly(true)
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.burn)) },
+                                        leadingIcon = {
+                                            Icon(
+                                                FlameIcon, null,
+                                                tint = if (draft.burnAtMs != null || draft.burnOnRead) MaterialTheme.colorScheme.error else LocalContentColor.current,
+                                            )
+                                        },
+                                        onClick = { menu = false; dialog = "burn" },
+                                    )
+                                }
+                                if (draft.entryId != null && !draft.burnt) {
                                     DropdownMenuItem(
                                         text = { Text(stringResource(R.string.to_trash)) },
                                         leadingIcon = { Icon(Icons.Filled.Delete, null) },
@@ -595,6 +627,7 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
 
             @Composable
             fun header() {
+                EntryBanner(draft)
                 if (finding) {
                     FindBar(findText, { findText = it }, findHits.count, findHits::hits, ::jump, onClose = { finding = false })
                     Spacer(Modifier.height(8.dp))
@@ -614,7 +647,7 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                         meta,
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary,
-                        modifier = if (isDiary) Modifier.clip(RoundedCornerShape(8.dp)).clickable { dialog = "date" }.padding(vertical = 4.dp) else Modifier,
+                        modifier = if (isDiary && !locked) Modifier.clip(RoundedCornerShape(8.dp)).clickable { dialog = "date" }.padding(vertical = 4.dp) else Modifier,
                     )
                 }
             }
@@ -623,7 +656,11 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
             fun attachments() {
                 if (ui.attaching) LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 4.dp))
                 if (draft.kind == EntryKind.TODO) {
-                    TaskSchedule(draft.dueDate, draft.repeat, draft.done, onDue = { hideKeyboard(); dialog = "due" }, onRepeat = { hideKeyboard(); dialog = "repeat" })
+                    TaskSchedule(
+                        draft.dueDate, draft.repeat, draft.done,
+                        onDue = { if (!locked) { hideKeyboard(); dialog = "due" } },
+                        onRepeat = { if (!locked) { hideKeyboard(); dialog = "repeat" } },
+                    )
                 }
                 EntryTags(draft.tags, editable = editing, onAdd = { dialog = "tag" }, onRemove = vm::removeDraftTag)
                 AttachmentStrip(
@@ -773,8 +810,8 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                         .verticalScroll(scroll)
                         .combinedClickable(
                             interactionSource = remember { MutableInteractionSource() }, indication = null,
-                            onLongClick = { editing = true },
-                        ) { editing = true }
+                            onLongClick = { if (!locked) editing = true },
+                        ) { if (!locked) editing = true }
                         .padding(horizontal = 20.dp, vertical = 4.dp),
                 ) {
                     header()
@@ -793,7 +830,7 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                             doc, draft.attachments, vm::embedImage,
                             onOpen = { viewing = it },
                             onToggleTask = { key, line ->
-                                commit(
+                                if (!locked) commit(
                                     doc.map { b ->
                                         when {
                                             b is DocText && b.key == key -> b.copy(text = Md.toggleTask(b.text, line))
@@ -808,8 +845,10 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                             find = find,
                             toggles = toggles,
                             onEditAt = { key, offset ->
-                                editing = true
-                                if (key != Long.MIN_VALUE) focus = FocusRequest(key, offset)
+                                if (!locked) {
+                                    editing = true
+                                    if (key != Long.MIN_VALUE) focus = FocusRequest(key, offset)
+                                }
                             },
                         )
                     }
@@ -837,6 +876,19 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
         "due" -> DueDialog(draft.dueDate, onPick = { vm.setDraftDue(it); dialog = null }, onDismiss = { dialog = null })
         "repeat" -> RepeatDialog(draft.repeat, draft.dueDate, onPick = { rule, start -> vm.setDraftRepeat(rule, start); dialog = null }, onDismiss = { dialog = null })
         "tag" -> TagDialog(ui.tags, onAdd = { vm.addDraftTag(it); dialog = null }, onDismiss = { dialog = null })
+        "burn" -> BurnDialog(
+            draft.burnAtMs, draft.burnOnRead,
+            onPick = { at, read -> vm.setDraftBurn(at, read); dialog = null },
+            onDismiss = { dialog = null },
+        )
+        "unlock" -> AlertDialog(
+            onDismissRequest = { dialog = null },
+            icon = { Icon(Icons.Filled.Lock, null) },
+            title = { Text(stringResource(R.string.read_only_off)) },
+            text = { Text(stringResource(R.string.read_only_off_hint)) },
+            confirmButton = { TextButton(onClick = { vm.setDraftReadOnly(false); dialog = null }) { Text(stringResource(R.string.read_only_off_confirm)) } },
+            dismissButton = { TextButton(onClick = { dialog = null }) { Text(stringResource(R.string.cancel)) } },
+        )
         "date" -> DiaryDateDialog(draft.diaryDate, onPick = { vm.setDraftDiaryDate(it); dialog = null }, onDismiss = { dialog = null })
         "attach" -> AttachDialog(
             onCamera = {
@@ -869,6 +921,7 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
         VoiceRecordDialog(onDone = { audio, ms -> recording = false; vm.attachVoice(audio, ms) }, onDismiss = { recording = false })
     }
     ui.cropping?.let { CropDialog(it, onDone = vm::finishCrop, onCancel = vm::cancelCrop) }
+    ui.history?.let { HistoryDialog(it, ui.purgeManual, onRestore = if (locked) null else vm::restoreRevision, onDismiss = vm::closeHistory) }
     linking?.let { (field, afterBrackets) ->
         LinkPickerDialog(
             ui.graphNodes(context).filter { it.id != draft.entryId },
@@ -890,6 +943,7 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
             savedLinks = ui.links.map { it.fromId to it.toId },
             onAddOut = { n ->
                 val field = active
+                // A protected entry's own text stays as it is: vm.editBody says so and does nothing.
                 if (editing && field != null) field.noteLink(n.title, n.id, false, n.isFolder)
                 else vm.editBody(Links.append(draft.body, n.title, n.isFolder, n.id))
             },

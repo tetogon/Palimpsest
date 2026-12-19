@@ -50,6 +50,14 @@ pub const T_ORDER: u8 = 0x15;
 pub const T_DUE: u8 = 0x16;
 /// How a to-do repeats (see [crate::repeat::Repeat::encode]); needs [T_DUE].
 pub const T_REPEAT: u8 = 0x17;
+/// Opens for reading only, until the flag is taken off: u8 1.
+pub const T_READ_ONLY: u8 = 0x18;
+/// Deleted for good, its blocks erased, once this unix time in ms has passed: u64 LE.
+pub const T_BURN_AT: u8 = 0x19;
+/// Deleted for good, its blocks erased, when it is next opened: u8 1.
+pub const T_BURN_ON_READ: u8 = 0x1A;
+/// A to-do being worked on (the board's middle column): u8 1. Ticking it off clears it.
+pub const T_DOING: u8 = 0x1B;
 
 /// PUT TLV: attachment reference, repeatable, nested TLV (spec §6.4).
 pub const T_ATTACHMENT: u8 = 0x09;

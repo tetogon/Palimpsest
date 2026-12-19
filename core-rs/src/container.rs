@@ -23,6 +23,14 @@ pub enum CoreError {
     Kdf(String),
     #[error("invalid argument: {0}")]
     Invalid(String),
+    /// One write would not fit in the format's limit for an operation (spec §5): an entry's
+    /// text and settings together past about 1 MiB. Nothing was written.
+    #[error("too large: {0} bytes")]
+    TooLarge(u64),
+    /// The entry is protected from editing (spec §6.3 `read_only`): its text and attachments
+    /// stay as they are until the flag is taken off. Nothing was written.
+    #[error("entry is read only")]
+    ReadOnly,
 }
 
 impl From<std::io::Error> for CoreError {
@@ -114,7 +122,16 @@ pub fn backup_opens(source: String, password: String, keyfile: Option<Vec<u8>>) 
     let src = Heap::new(&source);
     let salt = src.read_salt()?;
     let pk = PasswordKeys::derive(&password, keyfile.as_deref(), &salt)?;
-    Ok(find_keywrap(&src, &BlockCipher::new(&salt), &pk, &src.read_nonces()?)?.is_some())
+    let cipher = BlockCipher::new(&salt);
+    let nonces = src.read_nonces()?;
+    // As at unlock: only a KEYWRAP its own vault has not revoked opens it (spec §11.3), so a
+    // backup is not taken for one the password no longer opens. Read only, nothing written.
+    for k in find_keywraps(&src, &cipher, &pk, &nonces, false)? {
+        if !Inner::revoked_keywraps(&src, &cipher, &k.v, &nonces)?.contains(&k.keywrap_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The digest to pass as `keyfile` wherever a password is asked for: BLAKE2b-256 of the
