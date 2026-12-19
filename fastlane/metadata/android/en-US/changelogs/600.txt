@@ -1,0 +1,5 @@
+Version history: read earlier texts of a note and bring one back.
+Read-only notes, and notes that burn at a set time or after one more reading.
+Instant lock: shake the phone or press volume down twice.
+To-dos: Today, a calendar and a board (to do, doing, done); checklists show their progress.
+Fixes: no lost edits on lock, sync or a failed write; emergency drafts and attachments behave.
