@@ -1,5 +1,6 @@
 package app.palimpsest
 
+import android.graphics.Color
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -11,13 +12,18 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.graphics.luminance
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.palimpsest.ui.AppRoot
 import app.palimpsest.ui.PalimpsestTheme
+import app.palimpsest.ui.isDark
 import kotlin.math.sqrt
 
 class MainActivity : ComponentActivity(), SensorEventListener {
@@ -39,11 +45,24 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
         setContent {
             val values by settings.values.collectAsStateWithLifecycle()
+            val theme by app.themes.state.collectAsStateWithLifecycle()
             SideEffect {
                 applyScreenshots(values.allowScreenshots)
                 listenForShakes(values.shakeLock)
             }
-            PalimpsestTheme(values.theme) { AppRoot() }
+            val dark = values.theme.isDark()
+            PalimpsestTheme(dark, theme.css, theme.fonts) {
+                // The bars' icons go by the background, which the theme may turn dark or light.
+                val scheme = MaterialTheme.colorScheme
+                val night = scheme.background.luminance() < scheme.onBackground.luminance()
+                LaunchedEffect(night) {
+                    enableEdgeToEdge(
+                        SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { night },
+                        SystemBarStyle.auto(Color.argb(0xe6, 0xFF, 0xFF, 0xFF), Color.argb(0x80, 0x1b, 0x1b, 0x1b)) { night },
+                    )
+                }
+                AppRoot()
+            }
         }
     }
 

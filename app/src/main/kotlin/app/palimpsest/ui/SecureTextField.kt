@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
 import android.os.Build
+import android.text.Editable
 import android.text.InputType
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.graphics.toArgb
@@ -74,16 +75,22 @@ fun SecureTextField(
     /** No underline: for fields drawn inside their own container (search, editor). */
     plain: Boolean = false,
     typeface: Typeface? = null,
+    color: Color? = null,
+    /** Source text: no capitals, no suggestions, a fixed-width font. */
+    code: Boolean = false,
+    /** Colours the text after every change. */
+    decorate: ((Editable) -> Unit)? = null,
     /** Takes the focus and opens the keyboard when it appears. */
     autoFocus: Boolean = false,
     onDone: (() -> Unit)? = null,
 ) {
     val currentOnChange by rememberUpdatedState(onValueChange)
     val currentOnDone by rememberUpdatedState(onDone)
+    val currentDecorate by rememberUpdatedState(decorate)
     var visible by remember { mutableStateOf(false) }
     val echo = remember { EchoGuard() }
     val colors = MaterialTheme.colorScheme
-    val textColor = colors.onSurface.toArgb()
+    val textColor = (color ?: colors.onSurface).toArgb()
     val hintColor = colors.onSurfaceVariant.copy(alpha = 0.7f).toArgb()
     val highlight = colors.primary.copy(alpha = 0.3f).toArgb()
 
@@ -96,6 +103,8 @@ fun SecureTextField(
                     inputType = when {
                         password -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
                         singleLine -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                        code -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                         else -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                             InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
                     }
@@ -104,7 +113,7 @@ fun SecureTextField(
                     noAutofill()
                     this.hint = hint
                     textSize = textSizeSp
-                    typeface?.let { this.typeface = it }
+                    (typeface ?: Typeface.MONOSPACE.takeIf { code })?.let { this.typeface = it }
                     if (!singleLine) {
                         gravity = Gravity.TOP or Gravity.START
                         setLineSpacing(0f, 1.35f)
@@ -114,11 +123,13 @@ fun SecureTextField(
                         setPadding(0, paddingTop, 0, paddingBottom)
                     }
                     setText(value)
+                    decorate?.invoke(text)
                     echo.emitted = value
                     doAfterTextChanged {
                         val text = it?.toString().orEmpty()
                         echo.emitted = text
                         currentOnChange(text)
+                        if (it != null) currentDecorate?.invoke(it)
                     }
                     if (autoFocus) {
                         post {

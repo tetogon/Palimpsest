@@ -19,6 +19,12 @@ class AppSettings(context: Context) {
 
     data class Values(
         val theme: ThemeMode = ThemeMode.SYSTEM,
+        /**
+         * The whole app's theme ([app.palimpsest.ui.ThemeCss]): the unlock screen's and every
+         * vault's without one of its own ([Themes]).
+         */
+        val customTheme: Boolean = false,
+        val themeCss: String = "",
         val sort: SortOrder = SortOrder.UPDATED,
         val lockOnScreenOff: Boolean = true,
         /** 0 = never. */
@@ -40,6 +46,8 @@ class AppSettings(context: Context) {
         /** The diary shows a month calendar instead of the timeline. */
         val diaryCalendar: Boolean = false,
         val todoView: TodoView = TodoView.LIST,
+        /** Notes and their folders in one tree of rows, as in a file manager, instead of cards. */
+        val notesTree: Boolean = false,
         /** Shaking the phone locks the vault at once (while the app is open). */
         val shakeLock: Boolean = false,
         /** Volume down pressed twice quickly locks the vault at once (while the app is open). */
@@ -59,6 +67,8 @@ class AppSettings(context: Context) {
     private val _values = MutableStateFlow(
         Values(
             theme = runCatching { ThemeMode.valueOf(prefs.getString(THEME, null) ?: "") }.getOrDefault(ThemeMode.SYSTEM),
+            customTheme = prefs.getBoolean(CUSTOM_THEME, false),
+            themeCss = prefs.getString(THEME_CSS, null).orEmpty(),
             sort = runCatching { SortOrder.valueOf(prefs.getString(SORT, null) ?: "") }.getOrDefault(SortOrder.UPDATED),
             lockOnScreenOff = prefs.getBoolean(SCREEN_OFF, true),
             idleLockMinutes = prefs.getInt(IDLE, 5),
@@ -71,6 +81,7 @@ class AppSettings(context: Context) {
             swipeSections = prefs.getBoolean(SWIPE, true),
             diaryCalendar = prefs.getBoolean(DIARY_CALENDAR, false),
             todoView = runCatching { TodoView.valueOf(prefs.getString(TODO_VIEW, null) ?: "") }.getOrDefault(TodoView.LIST),
+            notesTree = prefs.getBoolean(NOTES_TREE, false),
             shakeLock = prefs.getBoolean(SHAKE_LOCK, false),
             volumeLock = prefs.getBoolean(VOLUME_LOCK, false),
             syncUri = prefs.getString(SYNC_URI, null),
@@ -82,6 +93,8 @@ class AppSettings(context: Context) {
     fun update(v: Values) {
         prefs.edit()
             .putString(THEME, v.theme.name)
+            .putBoolean(CUSTOM_THEME, v.customTheme)
+            .putString(THEME_CSS, v.themeCss)
             .putString(SORT, v.sort.name)
             .putBoolean(SCREEN_OFF, v.lockOnScreenOff)
             .putInt(IDLE, v.idleLockMinutes)
@@ -94,6 +107,7 @@ class AppSettings(context: Context) {
             .putBoolean(SWIPE, v.swipeSections)
             .putBoolean(DIARY_CALENDAR, v.diaryCalendar)
             .putString(TODO_VIEW, v.todoView.name)
+            .putBoolean(NOTES_TREE, v.notesTree)
             .putBoolean(SHAKE_LOCK, v.shakeLock)
             .putBoolean(VOLUME_LOCK, v.volumeLock)
             .putString(SYNC_URI, v.syncUri)
@@ -107,6 +121,8 @@ class AppSettings(context: Context) {
         const val NEVER = -1
         val BACKGROUND_OPTIONS = listOf(0, 60, 300, 900, 3600, 4 * 3600, 24 * 3600, NEVER)
         private const val THEME = "theme"
+        private const val CUSTOM_THEME = "custom_theme"
+        private const val THEME_CSS = "theme_css"
         private const val SORT = "sort"
         private const val SCREEN_OFF = "lock_on_screen_off"
         private const val IDLE = "idle_lock_minutes"
@@ -119,6 +135,7 @@ class AppSettings(context: Context) {
         private const val SWIPE = "swipe_sections"
         private const val DIARY_CALENDAR = "diary_calendar"
         private const val TODO_VIEW = "todo_view"
+        private const val NOTES_TREE = "notes_tree"
         private const val SHAKE_LOCK = "shake_lock"
         private const val VOLUME_LOCK = "volume_lock"
         private const val SYNC_URI = "sync_uri"

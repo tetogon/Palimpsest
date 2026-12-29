@@ -150,7 +150,7 @@ fun AttachmentStrip(
     ) {
         if (attachments.isEmpty()) {
             Box(
-                Modifier.height(96.dp).border(2.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp))
+                Modifier.height(96.dp).border(2.dp, MaterialTheme.colorScheme.outlineVariant, rounded(14.dp))
                     .padding(horizontal = 20.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -207,7 +207,7 @@ fun AttachmentStrip(
 /** One strip item, drawn only: taps and drags are handled by the strip. */
 @Composable
 private fun AttachmentTile(a: AttachmentInfo, playing: Boolean, loadThumb: suspend (String) -> Bitmap?) {
-    val shape = RoundedCornerShape(14.dp)
+    val shape = rounded(14.dp)
     if (a.isImage) {
         Thumbnail(a.attachmentId, loadThumb, Modifier.size(96.dp).clip(shape))
     } else if (a.isVideo) {
@@ -281,7 +281,7 @@ fun EmbeddedPhoto(
     val bitmap by produceState<Bitmap?>(null, a.attachmentId) { value = load(a.attachmentId) }
     val ratio = if (a.width > 0 && a.height > 0) a.width.toFloat() / a.height else 4f / 3f
     Box(
-        modifier.aspectRatio(ratio.coerceIn(0.5f, 3f)).clip(RoundedCornerShape(14.dp))
+        modifier.aspectRatio(ratio.coerceIn(0.5f, 3f)).clip(rounded(14.dp))
             .background(MaterialTheme.colorScheme.surfaceContainerHighest).combinedClickable(onClick = onOpen, onLongClick = onLongPress),
     ) {
         bitmap?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
@@ -297,9 +297,25 @@ fun RemoveAttachmentDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
     )
 }
 
-/** Full-screen photo with pinch-zoom and pan. Decoded in memory, never written to a file. */
+/** Before a photo or a video leaves the vault as a plain file. */
 @Composable
-fun ImageViewer(id: String, load: suspend (String) -> Bitmap?, onClose: () -> Unit) {
+fun SaveCopyDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(DownloadIcon, null) },
+        title = { Text(stringResource(R.string.file_save_copy)) },
+        text = { Text(stringResource(R.string.media_save_hint)) },
+        confirmButton = { TextButton(onClick = onConfirm) { Text(stringResource(R.string.save)) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+/**
+ * Full-screen photo with pinch-zoom and pan. Decoded in memory, never written to a file
+ * unless the user asks for a copy ([onSave]).
+ */
+@Composable
+fun ImageViewer(id: String, load: suspend (String) -> Bitmap?, onSave: (() -> Unit)?, onClose: () -> Unit) {
     val bitmap by produceState<Bitmap?>(null, id) { value = load(id) }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
@@ -324,6 +340,11 @@ fun ImageViewer(id: String, load: suspend (String) -> Bitmap?, onClose: () -> Un
             }
             IconButton(onClick = onClose, modifier = Modifier.align(Alignment.TopStart).systemBarsPadding().padding(8.dp)) {
                 Icon(Icons.Filled.Close, stringResource(R.string.close), tint = Color.White)
+            }
+            if (onSave != null) {
+                IconButton(onClick = onSave, modifier = Modifier.align(Alignment.TopEnd).systemBarsPadding().padding(8.dp)) {
+                    Icon(DownloadIcon, stringResource(R.string.file_save_copy), tint = Color.White)
+                }
             }
         }
     }
@@ -423,7 +444,7 @@ fun VoiceRecordDialog(onDone: (ByteArray, Long) -> Unit, onDismiss: () -> Unit) 
  * pauses and resumes; the slider seeks.
  */
 @Composable
-fun VideoPlayer(a: AttachmentInfo, load: suspend (String) -> ByteArray?, onClose: () -> Unit) {
+fun VideoPlayer(a: AttachmentInfo, load: suspend (String) -> ByteArray?, onSave: () -> Unit, onClose: () -> Unit) {
     val bytes by produceState<ByteArray?>(null, a.attachmentId) { value = load(a.attachmentId) }
     val player = remember { arrayOfNulls<MediaPlayer>(1) }
     var playing by remember { mutableStateOf(false) }
@@ -526,8 +547,9 @@ fun VideoPlayer(a: AttachmentInfo, load: suspend (String) -> ByteArray?, onClose
                     )
                 }
             }
-            IconButton(onClick = onClose, modifier = Modifier.align(Alignment.TopEnd).padding(8.dp)) {
-                Icon(Icons.Filled.Close, stringResource(R.string.close), tint = Color.White)
+            Row(Modifier.align(Alignment.TopEnd).padding(8.dp)) {
+                IconButton(onClick = onSave) { Icon(DownloadIcon, stringResource(R.string.file_save_copy), tint = Color.White) }
+                IconButton(onClick = onClose) { Icon(Icons.Filled.Close, stringResource(R.string.close), tint = Color.White) }
             }
         }
     }
@@ -545,7 +567,7 @@ fun FileDialog(a: AttachmentInfo, onOpen: () -> Unit, onSave: () -> Unit, onDism
                 Text(a.mime + " · " + formatSize(a.size), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(12.dp))
                 Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(onClick = onOpen).padding(vertical = 12.dp, horizontal = 8.dp),
+                    Modifier.fillMaxWidth().clip(rounded(12.dp)).clickable(onClick = onOpen).padding(vertical = 12.dp, horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(OpenInNewIcon, null, tint = MaterialTheme.colorScheme.primary)
@@ -553,7 +575,7 @@ fun FileDialog(a: AttachmentInfo, onOpen: () -> Unit, onSave: () -> Unit, onDism
                     Text(stringResource(R.string.file_open_with), style = MaterialTheme.typography.bodyLarge)
                 }
                 Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(onClick = onSave).padding(vertical = 12.dp, horizontal = 8.dp),
+                    Modifier.fillMaxWidth().clip(rounded(12.dp)).clickable(onClick = onSave).padding(vertical = 12.dp, horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(DownloadIcon, null, tint = MaterialTheme.colorScheme.primary)

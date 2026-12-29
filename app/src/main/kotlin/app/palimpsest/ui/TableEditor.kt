@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
@@ -75,7 +74,7 @@ fun TableEditor(
         val longest = table.cells.maxOf { row -> measurer.measure(row[c], style, maxLines = 1).size.width }
         with(density) { longest.toDp() + 28.dp }.coerceIn(88.dp, 260.dp)
     }
-    val shape = RoundedCornerShape(8.dp)
+    val shape = rounded(8.dp)
     Box(modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
         Column(Modifier.clip(shape).border(1.dp, scheme.outlineVariant, shape)) {
             table.cells.forEachIndexed { r, row ->

@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
@@ -112,7 +111,7 @@ fun TrashScreen(ui: UiState, vm: AppViewModel) {
 @Composable
 private fun TrashRow(e: EntrySummary, picker: Picker) {
     val picked = picker.isPicked(e.entryId)
-    val shape = RoundedCornerShape(16.dp)
+    val shape = rounded(16.dp)
     val daysLeft = e.trashedMs?.let { RETENTION_DAYS - (System.currentTimeMillis() - it) / 86_400_000L }?.coerceAtLeast(0) ?: 0
     val section = when (e.kind) {
         EntryKind.NOTE -> R.string.section_notes

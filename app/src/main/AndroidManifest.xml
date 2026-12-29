@@ -6,6 +6,8 @@
     <!-- Photos and voice notes are captured straight into memory; asked for on first use. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Opening one vault with a fingerprint or a face, if the user turns it on. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 

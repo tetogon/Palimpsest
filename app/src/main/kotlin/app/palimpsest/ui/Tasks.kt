@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
@@ -266,7 +265,7 @@ fun RepeatDialog(current: Repeat?, due: Int?, onPick: (Repeat?, Int?) -> Unit, o
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
-            shape = RoundedCornerShape(28.dp),
+            shape = rounded(28.dp),
             color = colors.surfaceContainerHigh,
             modifier = Modifier.fillMaxWidth(0.94f).widthIn(max = 520.dp),
         ) {
@@ -305,7 +304,7 @@ fun RepeatDialog(current: Repeat?, due: Int?, onPick: (Repeat?, Int?) -> Unit, o
 
                 if (preset == Preset.CUSTOM) {
                     Surface(
-                        shape = RoundedCornerShape(20.dp),
+                        shape = rounded(20.dp),
                         color = colors.surfaceContainerLowest,
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp).fillMaxWidth(),
                     ) {
@@ -407,7 +406,7 @@ fun RepeatDialog(current: Repeat?, due: Int?, onPick: (Repeat?, Int?) -> Unit, o
                         ) {
                             next.forEachIndexed { i, d ->
                                 Surface(
-                                    shape = RoundedCornerShape(12.dp),
+                                    shape = rounded(12.dp),
                                     color = if (i == 0) colors.primaryContainer else colors.surfaceContainerHighest,
                                     contentColor = if (i == 0) colors.onPrimaryContainer else colors.onSurfaceVariant,
                                 ) {

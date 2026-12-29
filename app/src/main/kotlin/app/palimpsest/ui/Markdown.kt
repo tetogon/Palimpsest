@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import app.palimpsest.ui.ThemeCss.Part
 
 enum class MdAlign { START, CENTER, END }
 
@@ -363,7 +364,16 @@ fun AnnotatedString.dimmed(terms: List<String>, dim: Color): AnnotatedString {
 }
 
 /** [find] and [dim]: a link without a match fades like the text around it. */
-private class InlineColors(val link: Color, val codeBackground: Color, val find: List<String> = emptyList(), val dim: Color = link)
+private class InlineColors(
+    val link: Color,
+    val codeBackground: Color,
+    val find: List<String> = emptyList(),
+    val dim: Color = link,
+    val code: Color = Color.Unspecified,
+    val strong: Color = Color.Unspecified,
+    val em: Color = Color.Unspecified,
+    val underline: Boolean = true,
+)
 
 /**
  * [links] false: link text and bare URLs come out as plain text, nothing to tap. With [math], a
@@ -377,7 +387,9 @@ private fun inline(
     links: Boolean = true,
     math: MathRenderer? = null,
 ): AnnotatedString = buildAnnotatedString {
-    val mono = SpanStyle(fontFamily = FontFamily.Monospace, background = colors.codeBackground, fontSize = 0.9.em)
+    val mono = SpanStyle(color = colors.code, fontFamily = FontFamily.Monospace, background = colors.codeBackground, fontSize = 0.9.em)
+    val bold = SpanStyle(color = colors.strong, fontWeight = FontWeight.Bold)
+    val italic = SpanStyle(color = colors.em, fontStyle = FontStyle.Italic)
     fun walk(s: String) {
         var at = 0
         for (m in Md.INLINE.findAll(s)) {
@@ -385,11 +397,11 @@ private fun inline(
             val g = m.groupValues
             when {
                 g[1].isNotEmpty() -> withStyle(mono) { append(g[1]) }
-                g[2].isNotEmpty() -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { walk(g[2]) }
-                g[3].isNotEmpty() -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { walk(g[3]) }
+                g[2].isNotEmpty() -> withStyle(bold) { walk(g[2]) }
+                g[3].isNotEmpty() -> withStyle(bold) { walk(g[3]) }
                 g[4].isNotEmpty() -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { walk(g[4]) }
-                g[5].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { walk(g[5]) }
-                g[6].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { walk(g[6]) }
+                g[5].isNotEmpty() -> withStyle(italic) { walk(g[5]) }
+                g[6].isNotEmpty() -> withStyle(italic) { walk(g[6]) }
                 g[7].isNotEmpty() -> if (links) link(g[8], g[7], colors, onLink) { walk(g[7]) } else walk(g[7])
                 g[9].isNotEmpty() -> if (links) link(g[9], g[9], colors, onLink) { append(g[9]) } else append(g[9])
                 g[10].isNotEmpty() ->
@@ -472,7 +484,7 @@ private fun AnnotatedString.Builder.link(
     val faded = colors.find.isNotEmpty() && Md.findRanges(label, colors.find).isEmpty()
     val annotation = LinkAnnotation.Clickable(
         tag = url,
-        styles = TextLinkStyles(SpanStyle(color = if (faded) colors.dim else colors.link, textDecoration = TextDecoration.Underline)),
+        styles = TextLinkStyles(SpanStyle(color = if (faded) colors.dim else colors.link, textDecoration = if (colors.underline) TextDecoration.Underline else TextDecoration.None)),
         linkInteractionListener = { onLink(url) },
     )
     withLink(annotation) { content() }
@@ -495,10 +507,22 @@ fun MarkdownText(
     val parsed = remember(body) { Md.parseLines(body) }
     val blocks = parsed.first
     val scheme = MaterialTheme.colorScheme
-    val body1 = ReadingStyle.copy(color = scheme.onSurface)
+    val theme = look
+    val body1 = reading.copy(color = scheme.onSurface)
+    val code = theme[Part.CODE]
+    val codeBackground = code.background ?: scheme.surfaceContainerHighest
+    val codeText = code.text(scheme.onSurface) ?: scheme.onSurface
+    val quote = theme[Part.QUOTE]
     val dim = scheme.onSurface.copy(alpha = 0.32f)
-    val colors = remember(scheme.primary, scheme.surfaceContainerHighest, find, dim) {
-        InlineColors(scheme.primary, scheme.surfaceContainerHighest, find, dim)
+    val colors = remember(scheme, theme, find, dim) {
+        InlineColors(
+            theme[Part.LINK].color ?: scheme.primary, codeBackground, find, dim,
+            // Without a theme the code keeps the colour of the text around it (a done task, a quote).
+            code = if (code.color == null && code.background == null) Color.Unspecified else codeText,
+            strong = theme[Part.STRONG].color ?: Color.Unspecified,
+            em = theme[Part.EM].color ?: Color.Unspecified,
+            underline = theme[Part.LINK].underline ?: true,
+        )
     }
     val textPx = with(LocalDensity.current) { body1.fontSize.toPx() }
     val math = remember(textPx, scheme.onSurface) { MathRenderer(textPx, scheme.onSurface.toArgb()) }
@@ -511,9 +535,9 @@ fun MarkdownText(
         inl(block.text), find,
         inlineContent = tex(block.text),
         style = when (block.level) {
-            1 -> MaterialTheme.typography.headlineMedium
-            2 -> MaterialTheme.typography.headlineSmall
-            else -> MaterialTheme.typography.titleLarge.copy(fontFamily = FontFamily.Serif)
+            1 -> theme[Part.H1].on(MaterialTheme.typography.headlineMedium)
+            2 -> theme[Part.H2].on(MaterialTheme.typography.headlineSmall)
+            else -> theme[Part.H3].on(MaterialTheme.typography.titleLarge.copy(fontFamily = theme.headingFont))
         },
         textAlign = block.align.textAlign(),
         modifier = m.padding(top = 6.dp),
@@ -554,11 +578,11 @@ fun MarkdownText(
                     )
                 }
                 is MdBlock.Quote -> Row(Modifier.height(IntrinsicSize.Min)) {
-                    Box(Modifier.width(3.dp).fillMaxHeight().background(scheme.primary, RoundedCornerShape(2.dp)))
+                    Box(Modifier.width((quote.borderWidth ?: 3f).dp).fillMaxHeight().background(quote.border ?: scheme.primary, RoundedCornerShape(2.dp)))
                     Spacer(Modifier.width(12.dp))
                     FindText(
                         inl(block.text), find,
-                        style = body1.copy(fontStyle = FontStyle.Italic, color = scheme.onSurfaceVariant),
+                        style = quote.on(body1.copy(fontStyle = FontStyle.Italic, color = scheme.onSurfaceVariant)),
                         inlineContent = tex(block.text),
                     )
                 }
@@ -587,13 +611,13 @@ fun MarkdownText(
                     }
                 }
                 is MdBlock.Code -> Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = scheme.surfaceContainerHighest,
+                    shape = code.shape(12.dp),
+                    color = codeBackground,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     FindText(
                         highlight(block.text, block.lang, codeColors).dimmed(find, dim), find,
-                        style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 14.sp, lineHeight = 20.sp, color = scheme.onSurface),
+                        style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 14.sp, lineHeight = 20.sp, color = codeText),
                         modifier = Modifier.horizontalScroll(rememberScrollState()).padding(12.dp),
                         softWrap = false,
                     )
@@ -616,7 +640,7 @@ private fun TableGrid(
     cell: @Composable (text: String, header: Boolean, align: MdAlign) -> Unit,
 ) {
     val rows = listOf(table.header) + table.rows
-    val shape = RoundedCornerShape(8.dp)
+    val shape = rounded(8.dp)
     Layout(
         content = {
             rows.forEachIndexed { r, row ->

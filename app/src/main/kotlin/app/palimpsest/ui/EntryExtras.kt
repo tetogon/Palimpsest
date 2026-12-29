@@ -14,7 +14,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Lock
@@ -70,7 +69,7 @@ internal fun EntryBanner(draft: Draft) {
     Surface(
         color = if (warn) colors.errorContainer else colors.surfaceContainerHigh,
         contentColor = if (warn) colors.onErrorContainer else colors.onSurfaceVariant,
-        shape = RoundedCornerShape(12.dp),
+        shape = rounded(12.dp),
         modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
     ) {
         Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -222,7 +221,7 @@ internal fun HistoryDialog(list: List<Revision>, purgeManual: Boolean, onRestore
                     }
                     items(list, key = { it.revisionId }) { r ->
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = rounded(12.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
                             modifier = Modifier.fillMaxWidth().clickable { open = r },
                         ) {

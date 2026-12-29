@@ -3,15 +3,19 @@ package app.palimpsest.ui
 import app.palimpsest.AttachmentProvider
 import app.palimpsest.FilePrep
 import android.app.Application
+import android.content.Context
 import androidx.annotation.StringRes
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.palimpsest.AppSettings
+import app.palimpsest.Biometrics
 import app.palimpsest.PalimpsestApp
 import app.palimpsest.R
 import android.graphics.Bitmap
 import android.content.Intent
 import android.net.Uri
+import android.webkit.MimeTypeMap
+import android.provider.DocumentsContract
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.LruCache
@@ -25,6 +29,7 @@ import app.palimpsest.ffi.CoreException
 import app.palimpsest.ffi.ImportResult
 import app.palimpsest.ffi.MergeResult
 import app.palimpsest.SyncFileProblem
+import app.palimpsest.Themes
 import app.palimpsest.VaultRepository
 import app.palimpsest.ffi.EntryDetail
 import app.palimpsest.ffi.EntryKind
@@ -233,6 +238,8 @@ data class UiState(
     val tags: List<TagCount> = emptyList(),
     /** Notes shown from this folder only; null = all notes. */
     val folderFilter: String? = null,
+    /** Folders opened in the tree of notes. In memory only: folder ids stay in the vault. */
+    val openFolders: Set<String> = emptySet(),
     /** While searching: results from this section only; null = every section. */
     val searchKind: EntryKind? = null,
     /** While searching: results from this folder and the folders in it only; null = anywhere. */
@@ -287,16 +294,21 @@ fun List<Folder>.path(id: String?): List<Folder> {
 
 /**
  * What the home screen shows: current section and folder, not trashed, sorted. In a folder,
- * only the notes right in it: its subfolders are shown as cards.
+ * only the notes right in it: its subfolders are shown as cards. In the tree, every note in
+ * a folder that is open.
  */
 fun UiState.visible(): List<EntrySummary> {
     if (query.isNotBlank()) return searchResults().sortedWith(order())
+    if (section == EntryKind.NOTE && appSettings.notesTree) return treeRows().mapNotNull { (it as? TreeRow.Note)?.entry }
     val list = entries.filter {
         it.kind == section && it.trashedMs == null &&
             (section != EntryKind.NOTE || folderFilter == null || it.folderId == folderFilter)
     }
-    return list.sortedWith(compareByDescending<EntrySummary> { it.pinned }.then(order()))
+    return list.sortedWith(listOrder())
 }
+
+/** Pinned first, then as sorted. */
+internal fun UiState.listOrder(): Comparator<EntrySummary> = compareByDescending<EntrySummary> { it.pinned }.then(order())
 
 private fun UiState.order(): Comparator<EntrySummary> = when (appSettings.sort) {
     AppSettings.SortOrder.UPDATED -> compareByDescending { it.updatedMs }
@@ -323,6 +335,8 @@ private fun Application.settings() = (this as PalimpsestApp).settings
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val repo = (app as PalimpsestApp).repository
     private val settings = app.settings()
+    private val biometrics = (app as PalimpsestApp).biometrics
+    private val themes = (app as PalimpsestApp).themes
     private val _ui = MutableStateFlow(UiState(appSettings = settings.values.value))
     val ui: StateFlow<UiState> = _ui
 
@@ -337,6 +351,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     init {
         repo.beforeLock = { session ->
             burnOpen(session)
+            _themeDraft.value?.let { css -> runCatching { sealedTheme = session.sealDraft(css.toByteArray()) } }
             try {
                 saveDraft(session)
             } catch (e: Exception) {
@@ -345,6 +360,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         repo.onBackground = { session ->
+            biometrics.cancel()
             session?.let(::autosave)
             autoSync(throttled = true)
         }
@@ -389,6 +405,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             repo.session.collect { session ->
                 if (session == null) {
                     cropFor = null
+                    saving = null
+                    _themeDraft.value = null
                     withMain { player.stop() }
                     thumbs.evictAll()
                     embeds.evictAll()
@@ -396,6 +414,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 } else {
                     showList(session)
                     restoreUnsaved(session)
+                    sealedTheme?.let { sealed ->
+                        runCatching { session.openDraft(sealed) }.getOrNull()?.let {
+                            _themeDraft.value = it.decodeToString()
+                            sealedTheme = null
+                        }
+                    }
                     autoSync()
                 }
             }
@@ -407,6 +431,49 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         work {
             if (!repo.unlock(password, keyfile)) slowFail(R.string.wrong_password)
         }
+    }
+
+    // ---- Fingerprint or face (spec §10.2) -----------------------------------------------------
+
+    /** Whether a fingerprint opens some vault: the app does not know which. */
+    val biometricsOn: StateFlow<Boolean> = biometrics.on
+
+    fun biometricsSupport() = biometrics.support()
+
+    /** [context]: the activity the system's prompt shows over. */
+    fun unlockWithBiometrics(context: Context) {
+        if (_ui.value.busy) return
+        clearMessages()
+        viewModelScope.launch {
+            val (answer, key) = biometrics.open(context)
+            if (key == null) return@launch biometricsMessage(answer)
+            work {
+                val opened = try { repo.unlockWith(key) } finally { key.fill(0) }
+                if (!opened) {
+                    biometrics.forget()
+                    fail(R.string.bio_stale)
+                }
+            }
+        }
+    }
+
+    fun enableBiometrics(context: Context) {
+        viewModelScope.launch {
+            val answer = biometrics.enable(context) { runCatching { repo.session.value?.quickKey() }.getOrNull() }
+            if (answer == Biometrics.Answer.DONE) done(R.string.bio_enabled) else biometricsMessage(answer)
+        }
+    }
+
+    fun disableBiometrics() = work {
+        biometrics.forget()
+        done(R.string.bio_disabled)
+    }
+
+    private fun biometricsMessage(answer: Biometrics.Answer) = when (answer) {
+        Biometrics.Answer.NOT_SET_UP -> fail(R.string.bio_not_set_up)
+        Biometrics.Answer.STALE -> fail(R.string.bio_stale)
+        Biometrics.Answer.FAILED -> fail(R.string.bio_failed)
+        Biometrics.Answer.DONE, Biometrics.Answer.CANCELLED -> Unit
     }
 
     fun openAppSettings() = _ui.update { it.copy(screen = Screen.AppPrefs(it.screen), error = null, info = null) }
@@ -424,6 +491,107 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun updateAppSettings(values: AppSettings.Values) {
         settings.update(values)
         _ui.update { it.copy(appSettings = values) }
+    }
+
+    /** What the app looks like now, and the fonts there are for it. */
+    val theme: StateFlow<Themes.State> = themes.state
+
+    /** A vault's theme left unsaved at a lock, sealed under its key: another vault never sees it. */
+    @Volatile
+    private var sealedTheme: ByteArray? = null
+
+    /** The theme being changed, null when it is as saved. */
+    private val _themeDraft = MutableStateFlow<String?>(null)
+    val themeDraft: StateFlow<String?> = _themeDraft
+
+    fun editTheme(css: String?) {
+        _themeDraft.value = css
+    }
+
+    /** A theme from a file, into the editor only: it is used once it is saved there. */
+    fun openTheme(uri: Uri) = work {
+        val bytes = resolver.openInputStream(uri)?.use { input ->
+            val buffer = ByteArray(ThemeCss.MAX_LENGTH + 1)
+            var n = 0
+            while (n < buffer.size) {
+                val r = input.read(buffer, n, buffer.size - n)
+                if (r < 0) break
+                n += r
+            }
+            buffer.copyOf(n)
+        } ?: error("no input")
+        val css = bytes.decodeToString().removePrefix("\uFEFF")
+        if (bytes.size > ThemeCss.MAX_LENGTH || '\u0000' in css || '\uFFFD' in css) fail(R.string.theme_bad_file) else editTheme(css)
+    }
+
+    /** [forVault] as it was when the page opened: a theme never lands elsewhere after a lock. */
+    private fun themeTarget(forVault: Boolean): Session? = if (forVault) repo.session.value ?: error("locked") else null
+
+    fun saveTheme(css: String, forVault: Boolean) = work {
+        val session = themeTarget(forVault)
+        if (session != null) themes.saveForVault(session, css) else setAppTheme(css)
+        editTheme(null)
+    }
+
+    /**
+     * Back to the app's standard look at once, whatever is saved or being changed: the theme seen
+     * goes, be it the vault's own or, for a vault without one, the whole app's. [onDone] gets
+     * the way to undo it.
+     */
+    fun standardTheme(forVault: Boolean, onDone: (undo: () -> Unit) -> Unit) = work {
+        val session = themeTarget(forVault)
+        val was = themes.state.value
+        val changes = _themeDraft.value
+        fun put(css: String) = if (session != null && was.own) themes.saveForVault(session, css) else setAppTheme(css)
+        put("")
+        editTheme(null)
+        onDone {
+            work {
+                check(repo.session.value === session)
+                put(was.css)
+                editTheme(changes)
+            }
+        }
+    }
+
+    /** The vault goes with the whole app's theme again. */
+    fun dropVaultTheme() = work {
+        themes.saveForVault(themeTarget(true)!!, null)
+        editTheme(null)
+    }
+
+    /** The unlock screen, and every vault without a theme of its own, get [css] as well. */
+    fun useThemeEverywhere(css: String) = work {
+        themes.fontsForApp(themeTarget(true)!!, css)
+        setAppTheme(css)
+        done(R.string.theme_everywhere_done)
+    }
+
+    private fun setAppTheme(css: String) {
+        updateAppSettings(_ui.value.appSettings.copy(themeCss = css, customTheme = css.isNotBlank()))
+        themes.refresh()
+    }
+
+    /** Every font of the vault, not only those in use. */
+    fun loadFonts() {
+        viewModelScope.launch(Dispatchers.IO) { runCatching { repo.session.value?.let { themes.load(it, all = true) } } }
+    }
+
+    /** [onAdded] gets the new font, to be used at once. */
+    fun addFont(uri: Uri, forVault: Boolean, onAdded: (LoadedFont) -> Unit) = work {
+        val session = themeTarget(forVault)
+        if (session != null && !Fonts.fromMemory) return@work fail(R.string.theme_font_old_android)
+        if (themes.state.value.fonts.count { (it.id != null) == forVault } >= MAX_FONTS) return@work fail(R.string.theme_font_many)
+        val file = try { FilePrep.read(getApplication(), uri) } catch (_: FilePrep.TooLarge) { return@work fail(R.string.theme_font_large) }
+        val font = try { themes.addFont(session, file.name, file.bytes) } finally { file.bytes.fill(0) }
+        if (font == null) fail(R.string.theme_font_bad) else onAdded(font)
+    }
+
+    fun removeFont(font: LoadedFont) = work { themes.removeFont(repo.session.value, font) }
+
+    fun exportTheme(uri: Uri, css: String) = work {
+        resolver.openOutputStream(uri, "wt")?.use { it.write(css.toByteArray()) } ?: error("no output")
+        done(R.string.theme_exported)
     }
 
     fun createVault(password: String, repeat: String, keyfile: ByteArray?) {
@@ -622,6 +790,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setFolderFilter(folderId: String?) = _ui.update { it.copy(folderFilter = folderId, selection = emptySet()) }
+
+    /** Cards or the tree; the folder being viewed is open in it. */
+    fun setNotesTree(on: Boolean) {
+        updateAppSettings(_ui.value.appSettings.copy(notesTree = on))
+        _ui.update { it.copy(openFolders = it.openFolders + it.folders.path(it.folderFilter).map { f -> f.folderId }, selection = emptySet()) }
+    }
+
+    fun toggleTreeFolder(id: String) = _ui.update { it.toggleFolder(id) }
+
+    /** New notes go to the top; what is open in the tree and selected stays so. */
+    fun treeTop() = _ui.update { it.copy(folderFilter = null) }
 
     fun toggleSelect(id: String) = _ui.update {
         it.copy(selection = if (id in it.selection) it.selection - id else it.selection + id)
@@ -1177,9 +1356,44 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }.getOrNull()
     }
 
-    /** Writes a plain copy of [a] where the user chose. It leaves the vault unencrypted. */
-    fun saveAttachment(a: AttachmentInfo, uri: Uri) = work {
-        val bytes = repo.session.value?.attachmentData(a.attachmentId) ?: return@work
+    /** The attachment a place is being picked for; here, so that turning the phone keeps it. */
+    @Volatile
+    private var saving: AttachmentInfo? = null
+
+    /** The picker for [a] is about to open: the file name to offer. It says nothing of the entry. */
+    fun startSaving(a: AttachmentInfo): String {
+        saving = a
+        val type = when {
+            a.isImage -> "image"
+            a.mime.startsWith("video/") -> "video"
+            else -> "file"
+        }
+        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(a.mime)
+        return a.name.ifEmpty { if (ext != null) "$type.$ext" else type }
+    }
+
+    /**
+     * Writes a plain copy of the attachment where the user chose ([uri]; null: cancelled). It
+     * leaves the vault unencrypted.
+     */
+    fun saveAttachment(uri: Uri?) {
+        val a = saving
+        saving = null
+        if (uri != null) saveAttachment(a, uri)
+    }
+
+    private fun saveAttachment(a: AttachmentInfo?, uri: Uri) = work {
+        val bytes = a?.let { repo.session.value?.attachmentData(it.attachmentId) }
+        if (bytes == null) {
+            // Locked while the picker was open. It has already made the file: take it away,
+            // unless it holds something (an existing one was picked).
+            val resolver = getApplication<Application>().contentResolver
+            runCatching {
+                val size = resolver.openFileDescriptor(uri, "r")?.use { it.statSize }
+                if (size == 0L) DocumentsContract.deleteDocument(resolver, uri)
+            }
+            return@work fail(R.string.file_save_locked)
+        }
         try {
             getApplication<Application>().contentResolver.openOutputStream(uri, "wt")?.use { it.write(bytes) } ?: error("no output")
         } finally {
@@ -1454,8 +1668,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             old.isEmpty() || new.isEmpty() -> fail(R.string.password_empty)
             new != repeat -> fail(R.string.passwords_differ)
             else -> work {
+                val hadBiometrics = biometrics.on.value
                 when (repo.changePassword(old, oldKeyfile, new, newKeyfile)) {
-                    ChangePasswordResult.CHANGED -> done(R.string.password_changed)
+                    ChangePasswordResult.CHANGED -> done(if (hadBiometrics) R.string.password_changed_bio else R.string.password_changed)
                     ChangePasswordResult.WRONG_PASSWORD -> slowFail(R.string.wrong_password)
                     ChangePasswordResult.PASSWORD_TAKEN -> slowFail(R.string.password_taken)
                 }
@@ -1648,7 +1863,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
 
-    private fun refresh(session: Session) = _ui.update {
+    private fun refresh(session: Session) {
+        // Before the lists: the vault's first screen is already in its own colours.
+        runCatching { themes.load(session) }
+        readLists(session)
+    }
+
+    private fun readLists(session: Session) = _ui.update {
         val folders = session.folders()
         val all = session.entries()
         it.copy(
@@ -1657,6 +1878,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             folders = folders,
             tags = session.tags(),
             folderFilter = it.folderFilter?.takeIf { f -> folders.any { x -> x.folderId == f } },
+            // The current folder is always in sight in the tree: just made, moved or linked to.
+            openFolders = it.openFolders + folders.path(it.folderFilter).map { f -> f.folderId },
             searchFolder = it.searchFolder?.takeIf { f -> folders.any { x -> x.folderId == f } },
         )
     }
@@ -1757,6 +1980,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private companion object {
         const val WRONG_PASSWORD_DELAY_MS = 1_000L
+        /** As many as the core keeps in one vault. */
+        private const val MAX_FONTS = 16
         private const val EMBED_SIDE = 1440
         const val SYNC_EVERY_MS = 15 * 60_000L
         const val AUTOSAVE_MS = 120_000L

@@ -78,6 +78,14 @@ class VaultRepository(private val file: File, private val transfers: File) {
     @Volatile
     var onLocked: (() -> Unit)? = null
 
+    /**
+     * Forgets the key a fingerprint opens a vault with ([Biometrics.forget]). Nobody knows
+     * which vault it is for, so it goes whenever that may be one that is gone or has a new
+     * password; it can always be turned on again.
+     */
+    @Volatile
+    var forgetBiometrics: () -> Unit = {}
+
     /** elapsedRealtime of the last touch or keystroke, for the idle lock. */
     @Volatile
     var lastActivity = SystemClock.elapsedRealtime()
@@ -90,6 +98,20 @@ class VaultRepository(private val file: File, private val transfers: File) {
     /** [keyfile]: the digest of a key file ([app.palimpsest.ui.Keyfiles]), if one is used. */
     fun unlock(password: String, keyfile: ByteArray?): Boolean {
         val s = container.unlock(password, keyfile) ?: return false
+        // The vault destroyed just now may be the one the fingerprint opened: with an earlier
+        // copy of the file, its key would still read it.
+        if (s.ruleFired()) forgetBiometrics()
+        touch()
+        _session.value = s
+        return true
+    }
+
+    /**
+     * Opens the vault [quickKey] was made for; false if it no longer opens one. A wipe rule
+     * fires here as well; the key is this vault's then, not the destroyed one's, and stays.
+     */
+    fun unlockWith(quickKey: ByteArray): Boolean {
+        val s = container.unlockWith(quickKey) ?: return false
         touch()
         _session.value = s
         return true
@@ -104,7 +126,9 @@ class VaultRepository(private val file: File, private val transfers: File) {
     }
 
     fun changePassword(old: String, oldKeyfile: ByteArray?, new: String, newKeyfile: ByteArray?): ChangePasswordResult =
-        container.changePassword(requireSession(), old, oldKeyfile, new, newKeyfile)
+        container.changePassword(requireSession(), old, oldKeyfile, new, newKeyfile).also {
+            if (it == ChangePasswordResult.CHANGED) forgetBiometrics()
+        }
 
     fun armWipe(targetPassword: String, keyfile: ByteArray?): ArmWipeResult = container.armWipe(requireSession(), targetPassword, keyfile)
 
@@ -116,6 +140,7 @@ class VaultRepository(private val file: File, private val transfers: File) {
     fun deleteVault() {
         val s = requireSession()
         container.deleteVault(s)
+        forgetBiometrics()
         AttachmentProvider.clear()
         _session.value = null
         s.close()
@@ -194,7 +219,7 @@ class VaultRepository(private val file: File, private val transfers: File) {
                 synchronized(this) {
                     opened?.close()
                     opened = null
-                    return restoreContainer(file.absolutePath, copy.absolutePath, password, keyfile)
+                    return restoreContainer(file.absolutePath, copy.absolutePath, password, keyfile).also { if (it) forgetBiometrics() }
                 }
             }
         } finally {

@@ -21,6 +21,8 @@ import android.text.style.ReplacementSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
+import android.text.TextPaint
+import android.text.style.MetricAffectingSpan
 import android.text.style.UnderlineSpan
 import android.view.Gravity
 import android.view.KeyEvent
@@ -72,6 +74,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.palimpsest.R
+import app.palimpsest.ui.ThemeCss.Part
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -84,6 +87,17 @@ private class MdBack(color: Int) : BackgroundColorSpan(color), MdMark
 private class MdStrike : StrikethroughSpan(), MdMark
 private class MdUnderline : UnderlineSpan(), MdMark
 private class MdMono : TypefaceSpan("monospace"), MdMark
+
+/** [TypefaceSpan] takes a font from a file only since Android 9. Bold and italic around it stay. */
+private class MdFont(private val font: Typeface) : MetricAffectingSpan(), MdMark {
+    override fun updateMeasureState(paint: TextPaint) = apply(paint)
+    override fun updateDrawState(paint: TextPaint) = apply(paint)
+
+    private fun apply(paint: TextPaint) {
+        paint.typeface = Typeface.create(font, paint.typeface?.style ?: Typeface.NORMAL)
+    }
+}
+
 private class MdQuote(color: Int) : QuoteSpan(color), MdMark
 private class MdAlignSpan(align: Layout.Alignment) : AlignmentSpan.Standard(align), MdMark
 
@@ -112,7 +126,20 @@ private class MdGlyph(private val glyph: String, private val color: Int) : Repla
     }
 }
 
-private class HighlightColors(var marker: Int = 0, var accent: Int = 0, var muted: Int = 0, var code: Int = 0, var dim: Int = 0)
+private class HighlightColors(var marker: Int = 0, var accent: Int = 0, var muted: Int = 0, var code: Int = 0, var dim: Int = 0) {
+    var link = 0
+    var quote = 0
+    var quoteBar = 0
+
+    /** Null: the colour of the text around it. */
+    var codeText: Int? = null
+    var strong: Int? = null
+    var em: Int? = null
+    val headings = Array(3) { Heading(0f, null, null) }
+
+    /** [size] relative to the text. */
+    class Heading(val size: Float, val color: Int?, val font: Typeface?)
+}
 
 /** Live Markdown styling inside the EditText. The text itself is never changed. */
 private object Highlighter {
@@ -138,24 +165,25 @@ private object Highlighter {
                 g[1] != null -> {
                     span(e, MdMono(), r.first, r.last + 1)
                     span(e, MdBack(c.code), r.first, r.last + 1)
+                    c.codeText?.let { span(e, MdColor(it), r.first, r.last + 1) }
                     if (hide) {
                         span(e, MdHidden(), r.first, r.first + 1)
                         span(e, MdHidden(), r.last, r.last + 1)
                     }
                 }
-                g[2] != null || g[3] != null -> inner(e, r, 2, c, hide) { MdStyle(Typeface.BOLD) }
+                g[2] != null || g[3] != null -> inner(e, r, 2, c, hide, c.strong) { MdStyle(Typeface.BOLD) }
                 g[4] != null -> inner(e, r, 2, c, hide) { MdStrike() }
-                g[5] != null || g[6] != null -> inner(e, r, 1, c, hide) { MdStyle(Typeface.ITALIC) }
+                g[5] != null || g[6] != null -> inner(e, r, 1, c, hide, c.em) { MdStyle(Typeface.ITALIC) }
                 g[7] != null -> {
                     val textEnd = g[7]!!.range.last + 1
-                    span(e, MdColor(c.accent), r.first, r.last + 1)
+                    span(e, MdColor(c.link), r.first, r.last + 1)
                     if (hide) {
                         span(e, MdUnderline(), r.first + 1, textEnd)
                         span(e, MdHidden(), r.first, r.first + 1)
                         span(e, MdHidden(), textEnd, r.last + 1)
                     }
                 }
-                g[9] != null -> span(e, MdColor(c.accent), r.first, r.last + 1)
+                g[9] != null -> span(e, MdColor(c.link), r.first, r.last + 1)
                 g[10] != null -> {
                     span(e, MdMono(), r.first, r.last + 1)
                     span(e, MdColor(c.accent), r.first, r.last + 1)
@@ -188,7 +216,10 @@ private object Highlighter {
         }
         Md.HEADING.matchEntire(body)?.let { m ->
             val level = m.groupValues[1].length
-            span(e, MdRelSize(floatArrayOf(1.45f, 1.3f, 1.15f)[level - 1]), bodyAt, end)
+            val look = c.headings[level - 1]
+            span(e, MdRelSize(look.size), bodyAt, end)
+            look.color?.let { span(e, MdColor(it), bodyAt, end) }
+            look.font?.let { span(e, MdFont(it), bodyAt, end) }
             span(e, MdStyle(Typeface.BOLD), bodyAt, end)
             val markerEnd = bodyAt + (m.groups[2]?.range?.first ?: level)
             if (hide) span(e, MdHidden(), bodyAt, markerEnd) else span(e, MdColor(c.marker), bodyAt, bodyAt + level)
@@ -217,20 +248,21 @@ private object Highlighter {
             return
         }
         Md.QUOTE.matchEntire(line)?.let { m ->
-            span(e, MdColor(c.muted), at, end)
+            span(e, MdColor(c.quote), at, end)
             span(e, MdStyle(Typeface.ITALIC), at, end)
             if (hide) {
                 span(e, MdHidden(), at, end - m.groupValues[1].length)
-                span(e, MdQuote(c.accent), at, end)
+                span(e, MdQuote(c.quoteBar), at, end)
             }
         }
     }
 
     /** Style the inside of a delimited token; dim its delimiters, or hide them. */
-    private fun inner(e: Editable, r: IntRange, delimiter: Int, c: HighlightColors, hide: Boolean, style: () -> Any) {
+    private fun inner(e: Editable, r: IntRange, delimiter: Int, c: HighlightColors, hide: Boolean, color: Int? = null, style: () -> Any) {
         val start = r.first
         val end = r.last + 1
         span(e, style(), start + delimiter, end - delimiter)
+        color?.let { span(e, MdColor(it), start + delimiter, end - delimiter) }
         span(e, if (hide) MdHidden() else MdColor(c.marker), start, start + delimiter)
         span(e, if (hide) MdHidden() else MdColor(c.marker), end - delimiter, end)
     }
@@ -702,7 +734,23 @@ fun MarkdownEditField(
     colors.marker = scheme.outline.toArgb()
     colors.accent = scheme.primary.toArgb()
     colors.muted = scheme.onSurfaceVariant.toArgb()
-    colors.code = scheme.surfaceContainerHighest.toArgb()
+    // The same as read mode (MarkdownText).
+    val theme = look
+    val note = theme[Part.NOTE]
+    val code = theme[Part.CODE]
+    val quote = theme[Part.QUOTE]
+    colors.code = (code.background ?: scheme.surfaceContainerHighest).toArgb()
+    colors.codeText = code.text(scheme.onSurface)?.toArgb()
+    colors.link = (theme[Part.LINK].color ?: scheme.primary).toArgb()
+    colors.quote = (quote.color ?: scheme.onSurfaceVariant).toArgb()
+    colors.quoteBar = (quote.border ?: scheme.primary).toArgb()
+    colors.strong = theme[Part.STRONG].color?.toArgb()
+    colors.em = theme[Part.EM].color?.toArgb()
+    val base = note.size ?: READING_SP
+    listOf(Part.H1 to 1.45f, Part.H2 to 1.3f, Part.H3 to 1.15f).forEachIndexed { i, (part, size) ->
+        val h = theme[part]
+        colors.headings[i] = HighlightColors.Heading(h.size?.div(base) ?: size, h.color?.toArgb(), h.font?.typeface)
+    }
     colors.dim = scheme.onSurface.copy(alpha = 0.32f).toArgb()
     val textColor = scheme.onSurface.toArgb()
     val hintColor = scheme.onSurfaceVariant.copy(alpha = 0.7f).toArgb()
@@ -738,9 +786,10 @@ fun MarkdownEditField(
                 imeOptions = context.incognitoFlag()
                 noAutofill()
                 gravity = Gravity.TOP or Gravity.START
-                typeface = Typeface.SERIF
-                textSize = textSizeSp
-                setLineSpacing(0f, 1.35f)
+                typeface = theme.typeface(Part.NOTE)
+                textSize = textSizeSp * base / READING_SP
+                // 1.35 of the font's own height is what 28/18 of its size is in read mode.
+                setLineSpacing(0f, 1.35f * (note.line ?: (28f / 18f)) / (28f / 18f))
                 background = null
                 setPadding(0, 0, 0, 0)
                 isVerticalScrollBarEnabled = false

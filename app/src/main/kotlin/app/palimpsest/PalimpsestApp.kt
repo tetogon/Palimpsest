@@ -31,6 +31,11 @@ class PalimpsestApp : Application() {
         private set
     lateinit var clipboard: ClipboardGuard
         private set
+    lateinit var biometrics: Biometrics
+        private set
+
+    lateinit var themes: Themes
+        private set
 
     private var backgroundLock: Job? = null
 
@@ -40,7 +45,13 @@ class PalimpsestApp : Application() {
         repository = VaultRepository(File(filesDir, "data.bin"), File(cacheDir, "transfer"))
         settings = AppSettings(this)
         clipboard = ClipboardGuard(this, settings)
-        repository.onLocked = { clipboard.clearOnLock() }
+        biometrics = Biometrics(this)
+        repository.forgetBiometrics = biometrics::forget
+        themes = Themes(this, settings) { repository.session.value }
+        repository.onLocked = {
+            themes.close()
+            clipboard.clearOnLock()
+        }
         // Create the container (and its initial chaff) on first launch, before any vault exists.
         scope.launch { repository.container }
 

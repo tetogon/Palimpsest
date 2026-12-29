@@ -97,7 +97,7 @@ fun InsertMenu(query: String, onPick: (InsertItem) -> Unit, onClose: () -> Unit,
                         Modifier.fillMaxWidth().clickable { onPick(item) }.padding(horizontal = 16.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.surfaceContainerHighest, modifier = Modifier.size(36.dp)) {
+                        Surface(shape = rounded(8.dp), color = MaterialTheme.colorScheme.surfaceContainerHighest, modifier = Modifier.size(36.dp)) {
                             Box(contentAlignment = Alignment.Center) {
                                 if (item.icon != null) {
                                     Icon(item.icon, null, Modifier.size(20.dp))

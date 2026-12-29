@@ -222,7 +222,7 @@ fun DragOverlay(drag: PhotoDrag, loadThumb: suspend (String) -> Bitmap?) {
             }
             null -> Unit
         }
-        val shape = RoundedCornerShape(14.dp)
+        val shape = rounded(14.dp)
         val ghostModifier = Modifier
             .offset { IntOffset((drag.pointer.x - ghost / 2 - origin.x).roundToInt(), (drag.pointer.y - ghost / 2 - origin.y).roundToInt()) }
             .size(84.dp)
@@ -263,7 +263,7 @@ fun DraggablePhoto(
     val tap by rememberUpdatedState(onTap)
     val coords = remember { arrayOfNulls<LayoutCoordinates>(1) }
     val haptic = LocalHapticFeedback.current
-    val shape = RoundedCornerShape(14.dp)
+    val shape = rounded(14.dp)
     val ratio = info?.let { if (it.width > 0 && it.height > 0) it.width.toFloat() / it.height else null } ?: (4f / 3f)
     val lifted = drag.item?.let { it.id == id && it.docKey == docKey } == true
     Box(
@@ -466,7 +466,7 @@ fun DocumentView(
                         val open = toggles.isOpen(b.key)
                         // A tap folds it; a long press edits its title.
                         Row(
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).combinedClickable(
+                            Modifier.fillMaxWidth().clip(rounded(8.dp)).combinedClickable(
                                 onClick = { toggles.onToggle(b.key) },
                                 onLongClick = onEditAt?.let { f -> { f(b.key, b.summary.length) } },
                             ),
@@ -474,7 +474,7 @@ fun DocumentView(
                         ) {
                             ToggleArrow(open, null)
                             if (b.summary.isBlank()) {
-                                Text(toggles.summaryHint, color = MaterialTheme.colorScheme.outline, style = ReadingStyle, modifier = Modifier.weight(1f))
+                                Text(toggles.summaryHint, color = MaterialTheme.colorScheme.outline, style = reading, modifier = Modifier.weight(1f))
                             } else {
                                 MarkdownText(b.summary, {}, onLink, Modifier.weight(1f), find = find)
                             }
@@ -515,7 +515,7 @@ class ToggleState(
 /** ▸ / ▾ in front of a toggle; [onClick] null when the whole row is the button. */
 @Composable
 private fun ToggleArrow(open: Boolean, onClick: (() -> Unit)?) {
-    val m = Modifier.padding(top = 2.dp).size(28.dp).clip(RoundedCornerShape(6.dp))
+    val m = Modifier.padding(top = 2.dp).size(28.dp).clip(rounded(6.dp))
     Box(if (onClick != null) m.clickable(onClick = onClick) else m, contentAlignment = Alignment.Center) {
         Icon(if (open) ToggleOpenIcon else ToggleClosedIcon, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }

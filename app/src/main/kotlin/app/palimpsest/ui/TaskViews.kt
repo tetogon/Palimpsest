@@ -254,7 +254,7 @@ internal fun TaskBoard(items: List<EntrySummary>, picker: Picker, drag: DragMove
             val key = COLUMN_TARGET + col.name
             val hot = drag.hover == key
             Surface(
-                shape = RoundedCornerShape(16.dp),
+                shape = rounded(16.dp),
                 color = if (hot) colors.primaryContainer else colors.surfaceContainerLow,
                 border = if (hot) BorderStroke(2.dp, colors.primary) else null,
                 modifier = Modifier.weight(1f).fillMaxHeight().dropTarget(drag, key).dropLift(hot),
@@ -288,7 +288,7 @@ private fun BoardCard(e: EntrySummary, picker: Picker, drag: DragMove, onDrop: (
     val picked = picker.isPicked(e.entryId)
     val carried = (drag.carried as? Carried.Notes)?.ids?.contains(e.entryId) == true
     val colors = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(12.dp)
+    val shape = rounded(12.dp)
     val title = e.title.ifBlank { stringResource(R.string.untitled) }
     Surface(
         shape = shape,

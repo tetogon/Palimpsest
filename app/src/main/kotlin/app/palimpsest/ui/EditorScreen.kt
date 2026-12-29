@@ -72,7 +72,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
@@ -120,6 +119,7 @@ import app.palimpsest.R
 import app.palimpsest.ffi.EntryKind
 import app.palimpsest.ffi.EntrySummary
 import app.palimpsest.ffi.Folder
+import app.palimpsest.ui.ThemeCss.Part
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -147,12 +147,9 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
     val filePick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let(vm::attachFile) }
     var video by remember { mutableStateOf<AttachmentInfo?>(null) }
     var file by remember { mutableStateOf<AttachmentInfo?>(null) }
-    var saving by remember { mutableStateOf<AttachmentInfo?>(null) }
-    val saveTo = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
-        val a = saving
-        saving = null
-        if (uri != null && a != null) vm.saveAttachment(a, uri)
-    }
+    // A photo or a video about to be saved as a plain file: asks first.
+    var copying by remember { mutableStateOf<AttachmentInfo?>(null) }
+    val saveTo = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*"), vm::saveAttachment)
     // Existing entries open for reading; new or empty ones straight into editing. A read-only
     // entry (or one that burnt as it opened) stays in reading until the flag is taken off.
     val locked = draft.readOnly || draft.burnt
@@ -162,6 +159,7 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
     // The colour marks the card in the list; inside, the entry keeps the plain background.
     val tint = noteColor(draft.color)
     val background = MaterialTheme.colorScheme.surface
+    val title = look[Part.TITLE]
     val isNote = draft.kind == EntryKind.NOTE
 
     // The body as blocks. Our own edits come back through the view model; anything else
@@ -633,7 +631,7 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                     Spacer(Modifier.height(8.dp))
                 }
                 if (draft.conflictBody != null) {
-                    Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = RoundedCornerShape(12.dp)) {
+                    Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = rounded(12.dp)) {
                         Column(Modifier.padding(12.dp)) {
                             Text(stringResource(R.string.conflict), style = MaterialTheme.typography.bodyMedium)
                             TextButton(onClick = vm::appendConflict) { Text(stringResource(R.string.conflict_append)) }
@@ -647,7 +645,7 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                         meta,
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary,
-                        modifier = if (isDiary && !locked) Modifier.clip(RoundedCornerShape(8.dp)).clickable { dialog = "date" }.padding(vertical = 4.dp) else Modifier,
+                        modifier = if (isDiary && !locked) Modifier.clip(rounded(8.dp)).clickable { dialog = "date" }.padding(vertical = 4.dp) else Modifier,
                     )
                 }
             }
@@ -693,8 +691,9 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                         SecureTextField(
                             draft.title, vm::editTitle,
                             stringResource(if (draft.kind == EntryKind.TODO) R.string.task_hint else R.string.title),
-                            Modifier.fillMaxWidth(), textSizeSp = 26f, plain = true,
-                            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD),
+                            Modifier.fillMaxWidth(), textSizeSp = title.size ?: 26f, plain = true,
+                            typeface = Typeface.create(look.typeface(Part.TITLE), if ((title.weight ?: 700) >= 600) Typeface.BOLD else Typeface.NORMAL),
+                            color = title.color,
                         )
                         attachments()
                         DocumentEditor(
@@ -818,7 +817,7 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
                     if (draft.title.isNotBlank()) {
                         FindText(
                             AnnotatedString(draft.title).dimmed(find, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.32f)), find,
-                            style = MaterialTheme.typography.headlineMedium,
+                            style = title.on(MaterialTheme.typography.headlineMedium),
                             modifier = Modifier.padding(top = 4.dp, bottom = 12.dp),
                         )
                     }
@@ -959,8 +958,17 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
             onDismiss = { linksOpen = false },
         )
     }
-    viewing?.let { id -> ImageViewer(id, vm::fullImage, onClose = { viewing = null }) }
-    video?.let { a -> VideoPlayer(a, vm::attachmentBytes, onClose = { video = null }) }
+    viewing?.let { id ->
+        ImageViewer(
+            id, vm::fullImage,
+            onSave = draft.attachments.firstOrNull { it.attachmentId == id }?.let { a -> { viewing = null; copying = a } },
+            onClose = { viewing = null },
+        )
+    }
+    video?.let { a -> VideoPlayer(a, vm::attachmentBytes, onSave = { video = null; copying = a }, onClose = { video = null }) }
+    copying?.let { a ->
+        SaveCopyDialog(onConfirm = { copying = null; saveTo.launch(vm.startSaving(a)) }, onDismiss = { copying = null })
+    }
     file?.let { a ->
         FileDialog(
             a,
@@ -974,8 +982,7 @@ fun EditorScreen(draft: Draft, ui: UiState, vm: AppViewModel) {
             },
             onSave = {
                 file = null
-                saving = a
-                saveTo.launch(a.name.ifEmpty { "file" })
+                saveTo.launch(vm.startSaving(a))
             },
             onDismiss = { file = null },
         )
@@ -1020,7 +1027,7 @@ private fun Backlinks(entryId: String?, ui: UiState, onOpen: (String) -> Unit, o
     Spacer(Modifier.height(6.dp))
     for (n in nodes) {
         Row(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            Modifier.fillMaxWidth().clip(rounded(12.dp))
                 .clickable { if (n.isFolder) onOpenFolder(n.id) else onOpen(n.id) }
                 .padding(vertical = 10.dp, horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1071,7 +1078,7 @@ private fun FindBar(
     onClose: () -> Unit,
 ) {
     var list by remember { mutableStateOf<List<FindHits.Hit>>(emptyList()) }
-    Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+    Surface(shape = rounded(24.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
         Row(Modifier.height(48.dp).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Filled.Search, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.width(10.dp))
@@ -1182,7 +1189,7 @@ private fun AttachDialog(
 @Composable
 private fun AttachRow(icon: androidx.compose.ui.graphics.vector.ImageVector, label: Int, onClick: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick).padding(vertical = 12.dp, horizontal = 8.dp),
+        Modifier.fillMaxWidth().clip(rounded(12.dp)).clickable(onClick = onClick).padding(vertical = 12.dp, horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(icon, null, tint = MaterialTheme.colorScheme.primary)

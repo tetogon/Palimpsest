@@ -107,6 +107,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.palimpsest.AppSettings
 import app.palimpsest.R
+import app.palimpsest.ui.ThemeCss.Part
 import app.palimpsest.ffi.EntryKind
 import app.palimpsest.ffi.EntrySummary
 import app.palimpsest.ffi.Folder
@@ -176,7 +177,10 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
     BackHandler(enabled = quickTask) { quickTask = false }
     // Back in a folder goes one level up, as in a file manager.
     val openFolder = ui.folders.firstOrNull { it.folderId == ui.folderFilter }
-    BackHandler(enabled = openFolder != null && ui.section == EntryKind.NOTE) { vm.setFolderFilter(openFolder?.parentId) }
+    val tree = ui.appSettings.notesTree
+    BackHandler(enabled = openFolder != null && ui.section == EntryKind.NOTE) {
+        if (tree) openFolder?.let { vm.toggleTreeFolder(it.folderId) } else vm.setFolderFilter(openFolder?.parentId)
+    }
     BackHandler(enabled = picker.active, onBack = vm::clearSelection)
 
     // Long press and drag: notes and folders onto folders.
@@ -233,11 +237,14 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
                     MenuAction(close, R.string.to_trash, Icons.Filled.Delete, vm::trashSelected)
                 }
             } else {
-                SearchBar(
-                    ui.query, vm::setQuery, vm::openSettings, vm::lock,
-                    tagsOpen = tagsOpen, activeTags = activeTags(ui.query).size, onTags = { tagsOpen = !tagsOpen },
-                    onSort = { dialog = HomeDialog.SORT }, onTrash = vm::openTrash, onGraph = vm::openGraph,
-                )
+                Themed(Part.INPUT) {
+                    SearchBar(
+                        ui.query, vm::setQuery, vm::openSettings, vm::lock,
+                        tagsOpen = tagsOpen, activeTags = activeTags(ui.query).size, onTags = { tagsOpen = !tagsOpen },
+                        onSort = { dialog = HomeDialog.SORT }, onTrash = vm::openTrash, onGraph = vm::openGraph,
+                        notesTree = tree.takeIf { ui.section == EntryKind.NOTE }, onNotesTree = vm::setNotesTree,
+                    )
+                }
             }
         },
         bottomBar = {
@@ -326,7 +333,7 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
                 val kind = SECTIONS[page].kind
                 val pageItems = if (kind == ui.section) items else ui.copy(section = kind).visible()
                 Column(Modifier.fillMaxSize()) {
-                    if (kind == EntryKind.NOTE) {
+                    if (kind == EntryKind.NOTE && !tree) {
                         FolderRow(
                             ui.folders, ui.folderFilter, vm::setFolderFilter,
                             onNew = { dialog = HomeDialog.NEW_FOLDER }, onEdit = { editFolder = it },
@@ -346,6 +353,12 @@ fun HomeScreen(ui: UiState, vm: AppViewModel) {
                     Box(Modifier.weight(1f)) {
                         when {
                             pageItems.isEmpty() && ui.query.isNotBlank() -> EmptyState(Icons.Filled.Search, R.string.no_results, null)
+                            kind == EntryKind.NOTE && tree -> NotesTree(
+                                remember(ui.entries, ui.folders, ui.openFolders, ui.appSettings.sort) { ui.treeRows() },
+                                current = ui.folderFilter, picker = picker,
+                                onTop = vm::treeTop, onToggleFolder = vm::toggleTreeFolder, onEditFolder = { editFolder = it },
+                                drag = drag, onDrop = dropped,
+                            )
                             kind == EntryKind.NOTE -> NotesGrid(
                                 pageItems, picker, vm::thumbnail,
                                 folders = if (ui.folderFilter != null && ui.query.isBlank()) ui.folders.filter { it.parentId == ui.folderFilter } else emptyList(),
@@ -435,12 +448,17 @@ private fun SearchBar(
     tagsOpen: Boolean,
     activeTags: Int,
     onTags: () -> Unit,
+    /** Whether notes show as a tree; null where there is no choice. */
+    notesTree: Boolean?,
+    onNotesTree: (Boolean) -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
+    val style = look[Part.INPUT]
     Surface(
         modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
-        shape = RoundedCornerShape(28.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = style.shape(28.dp),
+        color = style.background ?: MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = style.stroke(),
     ) {
         Row(Modifier.height(56.dp).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Filled.Search, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -466,6 +484,13 @@ private fun SearchBar(
                         leadingIcon = { Icon(SortIcon, null) },
                         onClick = { menu = false; onSort() },
                     )
+                    if (notesTree != null) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(if (notesTree) R.string.notes_as_cards else R.string.notes_as_tree)) },
+                            leadingIcon = { Icon(if (notesTree) BoardIcon else Icons.AutoMirrored.Filled.List, null) },
+                            onClick = { menu = false; onNotesTree(!notesTree) },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.graph)) },
                         leadingIcon = { Icon(GraphIcon, null) },
@@ -508,7 +533,7 @@ internal fun SelectionBar(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
-        shape = RoundedCornerShape(28.dp),
+        shape = rounded(28.dp),
         color = MaterialTheme.colorScheme.primaryContainer,
         contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
     ) {
@@ -728,7 +753,7 @@ private fun FolderPath(path: List<Folder>, onSelect: (String?) -> Unit) {
                 fontWeight = if (last) FontWeight.SemiBold else null,
                 maxLines = 1,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(rounded(8.dp))
                     .let { if (last) it else it.clickable { onSelect(f.folderId) } }
                     .padding(horizontal = 4.dp, vertical = 6.dp),
             )
@@ -749,14 +774,15 @@ private fun FolderCard(
     drag: DragMove,
     onDrop: (Carried, String) -> Unit,
 ) {
-    val shape = RoundedCornerShape(16.dp)
+    val style = look[Part.FOLDER]
+    val shape = style.shape(16.dp)
     val colors = MaterialTheme.colorScheme
     val hot = drag.hover == f.folderId
     val carried = (drag.carried as? Carried.FolderItem)?.id == f.folderId
     Surface(
         shape = shape,
-        color = if (hot) colors.primaryContainer else colors.surfaceContainerLow,
-        border = if (hot) BorderStroke(2.dp, colors.primary) else BorderStroke(1.dp, colors.outlineVariant),
+        color = if (hot) colors.primaryContainer else style.background ?: colors.surfaceContainerLow,
+        border = if (hot) BorderStroke(2.dp, colors.primary) else style.stroke(BorderStroke(1.dp, colors.outlineVariant)),
         modifier = Modifier
             .dropTarget(drag, f.folderId)
             .dropLift(hot)
@@ -803,7 +829,7 @@ internal fun Chip(
     /** Something is held over it, to be dropped in. */
     hot: Boolean = false,
 ) {
-    val shape = RoundedCornerShape(12.dp)
+    val shape = rounded(12.dp)
     val colors = MaterialTheme.colorScheme
     Surface(
         shape = shape,
@@ -860,20 +886,22 @@ private fun NotesGrid(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         items(folders, key = { "f-" + it.folderId }) { f ->
-            FolderCard(
-                f, allFolders.count { it.parentId == f.folderId },
-                onOpen = { onOpenFolder(f.folderId) }, onEdit = { onEditFolder(f) },
-                drag = drag, onDrop = onDrop,
-            )
+            Themed(Part.FOLDER) {
+                FolderCard(
+                    f, allFolders.count { it.parentId == f.folderId },
+                    onOpen = { onOpenFolder(f.folderId) }, onEdit = { onEditFolder(f) },
+                    drag = drag, onDrop = onDrop,
+                )
+            }
         }
         if (pinned.isNotEmpty()) {
             item(key = "h-pinned", span = StaggeredGridItemSpan.FullLine) { GridHeader(R.string.pinned) }
-            items(pinned, key = { it.entryId }) { e -> NoteCard(e, picker, loadThumb, drag, { carry(e) }, onDrop) }
+            items(pinned, key = { it.entryId }) { e -> Themed(Part.CARD, on = noteColor(e.color) == null) { NoteCard(e, picker, loadThumb, drag, { carry(e) }, onDrop) } }
             if (others.isNotEmpty()) {
                 item(key = "h-others", span = StaggeredGridItemSpan.FullLine) { GridHeader(R.string.others) }
             }
         }
-        items(others, key = { it.entryId }) { e -> NoteCard(e, picker, loadThumb, drag, { carry(e) }, onDrop) }
+        items(others, key = { it.entryId }) { e -> Themed(Part.CARD, on = noteColor(e.color) == null) { NoteCard(e, picker, loadThumb, drag, { carry(e) }, onDrop) } }
     }
 }
 
@@ -898,19 +926,20 @@ private fun NoteCard(
 ) {
     val picked = picker.isPicked(e.entryId)
     val carried = (drag.carried as? Carried.Notes)?.ids?.contains(e.entryId) == true
-    val shape = RoundedCornerShape(16.dp)
+    val style = look[Part.CARD]
+    val shape = style.shape(16.dp)
     val tint = noteColor(e.color)
     Surface(
         shape = shape,
         color = when {
             picked -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
             tint != null -> tint
-            else -> Color.Transparent
+            else -> style.background ?: Color.Transparent
         },
         border = when {
             picked -> BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
             tint != null -> null
-            else -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            else -> style.stroke(BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant))
         },
         modifier = Modifier
             .graphicsLayer { alpha = if (carried) 0.4f else 1f }
@@ -1029,7 +1058,7 @@ private fun SearchResults(
 ) {
     val terms = remember(query) { Md.findTerms(query) }
     LazyColumn(contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp)) {
-        items(items, key = { it.entryId }) { e -> SearchRow(e, folders, terms, picker, onSetDone) }
+        items(items, key = { it.entryId }) { e -> Themed(Part.CARD) { SearchRow(e, folders, terms, picker, onSetDone) } }
     }
 }
 
@@ -1046,12 +1075,13 @@ private fun marked(text: String, ranges: List<IntRange>, strong: Color): android
 @Composable
 private fun SearchRow(e: EntrySummary, folders: List<Folder>, terms: List<String>, picker: Picker, onSetDone: (String, Boolean) -> Unit) {
     val picked = picker.isPicked(e.entryId)
-    val shape = RoundedCornerShape(16.dp)
+    val style = look[Part.CARD]
+    val shape = style.shape(16.dp)
     val strong = MaterialTheme.colorScheme.onSurface
     Surface(
         shape = shape,
-        color = if (picked) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-        border = if (picked) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
+        color = if (picked) MaterialTheme.colorScheme.primaryContainer else style.background ?: MaterialTheme.colorScheme.surfaceContainerLow,
+        border = if (picked) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else style.stroke(),
         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(shape).pickable(picker, e.entryId),
     ) {
         Row(Modifier.padding(start = 6.dp, end = 14.dp, top = 6.dp, bottom = 12.dp)) {
@@ -1131,7 +1161,7 @@ private fun DiaryTimeline(items: List<EntrySummary>, picker: Picker) {
                     )
                 }
             }
-            items(entries, key = { it.entryId }) { e -> DiaryRow(e, picker) }
+            items(entries, key = { it.entryId }) { e -> Themed(Part.CARD) { DiaryRow(e, picker) } }
         }
     }
 }
@@ -1140,11 +1170,12 @@ private fun DiaryTimeline(items: List<EntrySummary>, picker: Picker) {
 internal fun DiaryRow(e: EntrySummary, picker: Picker) {
     val date = day(e.diaryDate, e.createdMs)
     val picked = picker.isPicked(e.entryId)
-    val shape = RoundedCornerShape(16.dp)
+    val style = look[Part.CARD]
+    val shape = style.shape(16.dp)
     Surface(
         shape = shape,
-        color = if (picked) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-        border = if (picked) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
+        color = if (picked) MaterialTheme.colorScheme.primaryContainer else style.background ?: MaterialTheme.colorScheme.surfaceContainerLow,
+        border = if (picked) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else style.stroke(),
         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(shape).pickable(picker, e.entryId),
     ) {
         Row(Modifier.padding(14.dp)) {
@@ -1229,11 +1260,14 @@ private fun TodoList(
 @Composable
 private fun PlusButton(onClick: () -> Unit, onLongClick: (() -> Unit)?) {
     val haptic = LocalHapticFeedback.current
-    val shape = RoundedCornerShape(16.dp)
+    val style = look[Part.BUTTON]
+    val shape = style.shape(16.dp)
+    val ink = MaterialTheme.colorScheme.onPrimaryContainer
     Surface(
         shape = shape,
-        color = MaterialTheme.colorScheme.primaryContainer,
-        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        color = style.background ?: MaterialTheme.colorScheme.primaryContainer,
+        contentColor = style.text(ink) ?: ink,
+        border = style.stroke(),
         shadowElevation = 6.dp,
         modifier = Modifier.size(56.dp),
     ) {
@@ -1265,7 +1299,7 @@ private fun QuickTaskBar(onAdd: (String) -> Unit, onClose: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onClose) { Icon(Icons.Filled.Close, stringResource(R.string.close)) }
-            Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.weight(1f)) {
+            Surface(shape = rounded(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.weight(1f)) {
                 Box(Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
                     SecureTextField(text, { text = it }, stringResource(R.string.new_task_hint), Modifier.fillMaxWidth(), plain = true, autoFocus = true, onDone = add)
                 }
@@ -1278,7 +1312,7 @@ private fun QuickTaskBar(onAdd: (String) -> Unit, onClose: () -> Unit) {
 @Composable
 internal fun TodoRow(e: EntrySummary, picker: Picker, onSetDone: (String, Boolean) -> Unit) {
     val picked = picker.isPicked(e.entryId)
-    val shape = RoundedCornerShape(12.dp)
+    val shape = rounded(12.dp)
     Surface(
         shape = shape,
         color = if (picked) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
@@ -1419,7 +1453,7 @@ internal fun FolderPickerDialog(
 @Composable
 private fun PickRow(label: String, icon: ImageVector?, selected: Boolean, onClick: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).combinedClickableOnce(onClick).padding(vertical = 12.dp, horizontal = 8.dp),
+        Modifier.fillMaxWidth().clip(rounded(12.dp)).combinedClickableOnce(onClick).padding(vertical = 12.dp, horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (icon != null) Icon(icon, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) else Spacer(Modifier.size(24.dp))
@@ -1441,7 +1475,7 @@ internal fun NameDialog(title: Int, initial: String, onDone: (String) -> Unit, o
         onDismissRequest = onDismiss,
         title = { Text(stringResource(title)) },
         text = {
-            Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+            Surface(shape = rounded(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                 Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                     SecureTextField(name, { name = it }, stringResource(R.string.folder_name), Modifier.fillMaxWidth(), plain = true, onDone = { onDone(name) })
                 }
@@ -1471,7 +1505,7 @@ private fun FolderEditDialog(folder: Folder, onRename: (String) -> Unit, onDelet
         title = { Text(stringResource(R.string.folder)) },
         text = {
             Column {
-                Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                Surface(shape = rounded(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                     Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                         SecureTextField(name, { name = it }, stringResource(R.string.folder_name), Modifier.fillMaxWidth(), plain = true)
                     }

@@ -42,6 +42,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import app.palimpsest.R
 import app.palimpsest.ffi.EntrySummary
+import app.palimpsest.ui.ThemeCss.Part
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
@@ -114,7 +115,7 @@ internal fun DiaryCalendar(
                 }
             }
         }
-        items(chosen, key = { it.entryId }) { e -> DiaryRow(e, picker) }
+        items(chosen, key = { it.entryId }) { e -> Themed(Part.CARD) { DiaryRow(e, picker) } }
         if (earlier.isNotEmpty()) {
             item(key = "earlier") {
                 Text(
@@ -132,7 +133,7 @@ internal fun DiaryCalendar(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(start = 4.dp, top = 4.dp),
                     )
-                    DiaryRow(e, picker)
+                    Themed(Part.CARD) { DiaryRow(e, picker) }
                 }
             }
         }

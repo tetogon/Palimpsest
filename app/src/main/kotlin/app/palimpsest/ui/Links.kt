@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Add
@@ -126,7 +125,7 @@ internal fun LinkPickerDialog(nodes: List<GNode>, title: Int, onPick: (GNode) ->
         title = { Text(stringResource(title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                Surface(shape = rounded(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                     Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
                         SecureTextField(query, { query = it }, stringResource(R.string.note_link_search), Modifier.fillMaxWidth(), plain = true)
                     }
@@ -143,7 +142,7 @@ internal fun LinkPickerDialog(nodes: List<GNode>, title: Int, onPick: (GNode) ->
 @Composable
 private fun NodeRow(n: GNode, onClick: () -> Unit, trailing: (@Composable () -> Unit)? = null) {
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick).padding(vertical = 8.dp, horizontal = 8.dp),
+        Modifier.fillMaxWidth().clip(rounded(12.dp)).clickable(onClick = onClick).padding(vertical = 8.dp, horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(if (n.isFolder) FolderIcon else NoteLinkIcon, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)

@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.Icon
@@ -225,7 +224,7 @@ fun DragGhost(drag: DragMove, origin: Offset) {
     val colors = MaterialTheme.colorScheme
     Box(Modifier.offset { IntOffset(at.x.roundToInt(), at.y.roundToInt()) }) {
         Surface(
-            shape = RoundedCornerShape(16.dp),
+            shape = rounded(16.dp),
             color = if (hot) colors.primary else colors.inverseSurface,
             contentColor = if (hot) colors.onPrimary else colors.inverseOnSurface,
             shadowElevation = 12.dp,

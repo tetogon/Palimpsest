@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Button
@@ -444,7 +443,7 @@ internal fun ForceGraph(
         if (from != null) {
             val to = linkTo
             Surface(
-                shape = RoundedCornerShape(16.dp),
+                shape = rounded(16.dp),
                 color = when {
                     to == null -> scheme.surfaceContainerHigh
                     unlinking -> scheme.errorContainer
@@ -475,7 +474,7 @@ internal fun ForceGraph(
         if (card != null) {
             val e = nodes[card]
             Surface(
-                shape = RoundedCornerShape(20.dp),
+                shape = rounded(20.dp),
                 color = scheme.surfaceContainerHigh,
                 tonalElevation = 3.dp,
                 modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(16.dp).fillMaxWidth(),

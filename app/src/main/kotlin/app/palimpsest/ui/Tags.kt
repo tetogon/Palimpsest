@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -40,17 +41,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import app.palimpsest.R
+import app.palimpsest.ui.ThemeCss.Part
 import app.palimpsest.ffi.TagCount
 
 /** Small "#tag" chip. [onRemove] adds a ×; [selected] fills it. */
 @Composable
 fun TagChip(tag: String, selected: Boolean = false, onClick: (() -> Unit)? = null, onRemove: (() -> Unit)? = null) {
-    val shape = RoundedCornerShape(8.dp)
+    val style = look[Part.TAG]
+    val shape = style.shape(8.dp)
     val colors = MaterialTheme.colorScheme
     Surface(
         shape = shape,
-        color = if (selected) colors.tertiaryContainer else colors.surfaceContainerHigh.copy(alpha = 0.7f),
-        contentColor = if (selected) colors.onTertiaryContainer else colors.onSurfaceVariant,
+        color = if (selected) colors.tertiaryContainer else style.background ?: colors.surfaceContainerHigh.copy(alpha = 0.7f),
+        contentColor = if (selected) colors.onTertiaryContainer else style.text(colors.onSurfaceVariant) ?: colors.onSurfaceVariant,
+        border = if (selected) null else style.stroke(),
         modifier = Modifier.clip(shape).let { m -> if (onClick != null) m.clickable(onClick = onClick) else m },
     ) {
         Row(Modifier.height(30.dp).padding(start = 10.dp, end = if (onRemove != null) 4.dp else 10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -77,10 +81,10 @@ fun EntryTags(tags: List<String>, editable: Boolean, onAdd: () -> Unit, onRemove
         for (t in tags) TagChip(t, onRemove = if (editable) ({ onRemove(t) }) else null)
         if (editable) {
             Surface(
-                shape = RoundedCornerShape(8.dp),
+                shape = rounded(8.dp),
                 color = Color.Transparent,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onAdd),
+                modifier = Modifier.clip(rounded(8.dp)).clickable(onClick = onAdd),
             ) {
                 Row(Modifier.height(30.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Filled.Add, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -104,7 +108,7 @@ fun activeTags(query: String) = query.split(' ').filter { it.startsWith("#") && 
 fun TagPanel(tags: List<TagCount>, query: String, onToggle: (String) -> Unit, onEdit: (TagCount) -> Unit) {
     val active = activeTags(query)
     Surface(
-        shape = RoundedCornerShape(20.dp),
+        shape = rounded(20.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
     ) {
@@ -115,17 +119,22 @@ fun TagPanel(tags: List<TagCount>, query: String, onToggle: (String) -> Unit, on
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     for (t in tags) {
                         val on = t.name.lowercase() in active
-                        val shape = RoundedCornerShape(8.dp)
+                        val style = look[Part.TAG]
+                        val shape = style.shape(8.dp)
                         Surface(
                             shape = shape,
-                            color = if (on) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-                            contentColor = if (on) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (on) MaterialTheme.colorScheme.tertiaryContainer else style.background ?: MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = when {
+                                on -> MaterialTheme.colorScheme.onTertiaryContainer
+                                else -> style.text(MaterialTheme.colorScheme.onSurfaceVariant) ?: MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            border = if (on) null else style.stroke(),
                             modifier = Modifier.clip(shape).combinedClickable(onClick = { onToggle(t.name) }, onLongClick = { onEdit(t) }),
                         ) {
                             Row(Modifier.height(32.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text("#${t.name}", style = MaterialTheme.typography.labelLarge, maxLines = 1)
                                 Spacer(Modifier.width(6.dp))
-                                Text("${t.count}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
+                                Text("${t.count}", style = MaterialTheme.typography.labelSmall, color = LocalContentColor.current.copy(alpha = 0.7f))
                             }
                         }
                     }
@@ -170,7 +179,7 @@ fun TagEditDialog(tag: TagCount, onRename: (String) -> Unit, onDelete: () -> Uni
         title = { Text("#${tag.name}") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                Surface(shape = rounded(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                     Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
                         SecureTextField(name, { name = it }, stringResource(R.string.tag_name), Modifier.fillMaxWidth(), plain = true, onDone = {
                             if (name.isNotBlank()) onRename(name)
@@ -197,7 +206,7 @@ fun TagDialog(existing: List<TagCount>, onAdd: (String) -> Unit, onDismiss: () -
         title = { Text(stringResource(R.string.add_tag)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                Surface(shape = rounded(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                     Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
                         SecureTextField(text, { text = it }, stringResource(R.string.tag_name), Modifier.fillMaxWidth(), plain = true, onDone = {
                             if (text.isNotBlank()) onAdd(text)

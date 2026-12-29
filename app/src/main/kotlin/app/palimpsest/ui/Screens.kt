@@ -26,7 +26,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -49,6 +48,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeTopAppBar
@@ -75,6 +75,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -90,6 +91,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.palimpsest.AppSettings
 import app.palimpsest.R
+import app.palimpsest.ui.ThemeCss.Part
 
 @Composable
 fun AppRoot(vm: AppViewModel = viewModel()) {
@@ -107,7 +109,13 @@ fun AppRoot(vm: AppViewModel = viewModel()) {
     // Every screen paints the themed background itself: no grey window behind black text.
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         when (val screen = ui.screen) {
-            Screen.Unlock -> UnlockScreen(ui.busy, ui.error, vm::unlock, vm::showCreate, vm::openAppSettings)
+            Screen.Unlock -> {
+                val biometrics by vm.biometricsOn.collectAsStateWithLifecycle()
+                UnlockScreen(
+                    ui.busy, ui.error, vm::unlock, vm::showCreate, vm::openAppSettings,
+                    onBiometrics = if (biometrics) ({ vm.unlockWithBiometrics(context) }) else null,
+                )
+            }
             Screen.CreateVault -> {
                 BackHandler(onBack = vm::showUnlock)
                 CreateVaultScreen(ui.busy, ui.error, vm::createVault, vm::showUnlock)
@@ -117,7 +125,7 @@ fun AppRoot(vm: AppViewModel = viewModel()) {
             is Screen.Editor -> {
                 BackHandler(onBack = vm::closeEditor)
                 // A fresh editor for every opening, also when a link leads from entry to entry.
-                key(screen.visit) { EditorScreen(screen.draft, ui, vm) }
+                key(screen.visit) { Themed(Part.NOTE) { EditorScreen(screen.draft, ui, vm) } }
             }
             is Screen.Graph -> {
                 BackHandler(onBack = vm::closeGraph)
@@ -137,14 +145,20 @@ fun AppRoot(vm: AppViewModel = viewModel()) {
 
 // ---- Building blocks ----------------------------------------------------------------------
 
-private val FieldShape = RoundedCornerShape(16.dp)
+private val FieldShape @Composable get() = look[Part.BUTTON].shape(16.dp)
 
 /** Rounded tonal box around a [SecureTextField]: the look of the search bar, for forms. */
 @Composable
 private fun FieldBox(content: @Composable () -> Unit) {
-    Surface(shape = FieldShape, color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+    val style = look[Part.INPUT]
+    Surface(
+        shape = style.shape(16.dp),
+        color = style.background ?: MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = style.stroke(),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
         Box(Modifier.heightIn(min = 56.dp).padding(start = 16.dp, end = 4.dp), contentAlignment = Alignment.CenterStart) {
-            content()
+            Themed(Part.INPUT, content = content)
         }
     }
 }
@@ -157,7 +171,8 @@ private fun PasswordBox(value: String, onChange: (String) -> Unit, @StringRes hi
 }
 
 @Composable
-private fun BigButton(@StringRes text: Int, onClick: () -> Unit, enabled: Boolean = true, danger: Boolean = false) {
+private fun BigButton(@StringRes text: Int, onClick: () -> Unit, modifier: Modifier = Modifier.fillMaxWidth(), enabled: Boolean = true, danger: Boolean = false) {
+    val style = look[Part.BUTTON]
     Button(
         onClick = onClick,
         enabled = enabled,
@@ -165,9 +180,13 @@ private fun BigButton(@StringRes text: Int, onClick: () -> Unit, enabled: Boolea
         colors = if (danger) {
             ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error, contentColor = MaterialTheme.colorScheme.onError)
         } else {
-            ButtonDefaults.buttonColors()
+            ButtonDefaults.buttonColors(
+                containerColor = style.background ?: Color.Unspecified,
+                contentColor = style.text(MaterialTheme.colorScheme.onPrimary) ?: Color.Unspecified,
+            )
         },
-        modifier = Modifier.fillMaxWidth().height(56.dp),
+        border = if (enabled) style.stroke() else null,
+        modifier = modifier.height(56.dp),
     ) { Text(stringResource(text), style = MaterialTheme.typography.titleMedium) }
 }
 
@@ -214,6 +233,8 @@ private fun UnlockScreen(
     onUnlock: (String, ByteArray?) -> Unit,
     onCreate: () -> Unit,
     onAppSettings: () -> Unit,
+    /** Null when it is off. Only by a tap, never by itself: a vault just locked must not ask for a finger. */
+    onBiometrics: (() -> Unit)?,
 ) {
     var password by remember { mutableStateOf("") }
     // Kept after a wrong attempt, so a mistyped password does not mean picking the file again.
@@ -229,7 +250,7 @@ private fun UnlockScreen(
         FormPage {
             Emblem()
             Spacer(Modifier.height(4.dp))
-            Text(stringResource(R.string.app_name), style = MaterialTheme.typography.displaySmall.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Serif))
+            Text(stringResource(R.string.app_name), style = MaterialTheme.typography.displaySmall.copy(fontFamily = look.headingFont))
             Text(
                 stringResource(R.string.unlock_subtitle),
                 style = MaterialTheme.typography.bodyLarge,
@@ -244,7 +265,14 @@ private fun UnlockScreen(
             if (busy) {
                 Box(Modifier.height(56.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             } else {
-                BigButton(R.string.unlock, submit, enabled = password.isNotEmpty() && !reading)
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    BigButton(R.string.unlock, submit, Modifier.weight(1f), enabled = password.isNotEmpty() && !reading)
+                    if (onBiometrics != null) {
+                        FilledTonalIconButton(onClick = onBiometrics, shape = FieldShape, modifier = Modifier.size(56.dp)) {
+                            Icon(FingerprintIcon, stringResource(R.string.bio_open), Modifier.size(28.dp))
+                        }
+                    }
+                }
             }
             TextButton(onClick = onCreate, enabled = !busy) {
                 Text(stringResource(R.string.new_vault), style = MaterialTheme.typography.titleSmall)
@@ -328,18 +356,30 @@ private fun CreateVaultScreen(
 
 private const val REPO_URL = "https://github.com/tetogon/Palimpsest"
 
-private enum class SettingsDialog { IDLE, BACKGROUND, CHANGE_PASSWORD, WIPE, RECLAIM, DELETE_VAULT, RESTORE, RESTORE_PASSWORD, IMPORT, EXPORT, MERGE, SYNC, MD_EXPORT, CRASH, INCOGNITO_OFF }
+private enum class SettingsDialog { IDLE, BACKGROUND, CHANGE_PASSWORD, WIPE, RECLAIM, DELETE_VAULT, RESTORE, RESTORE_PASSWORD, IMPORT, EXPORT, MERGE, SYNC, MD_EXPORT, CRASH, INCOGNITO_OFF, BIOMETRICS }
 
+/**
+ * Without a vault open ([withVault] false, from the unlock screen) only what a new phone needs
+ * and what gives nothing away: the theme, restoring, importing, help. The rest would let anyone
+ * holding the phone weaken the protection unseen, copy the container or point the sync at a
+ * file of their own. It stops a quick look, not someone who makes a vault of their own first
+ * (threat model, R15).
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsScreen(ui: UiState, withVault: Boolean, vm: AppViewModel, onBack: () -> Unit) {
+    var themePage by rememberSaveable { mutableStateOf(false) }
+    if (themePage) return ThemeScreen(ui, forVault = withVault, vm, onBack = { themePage = false })
     val values = ui.appSettings
+    val theme by vm.theme.collectAsStateWithLifecycle()
     val change = vm::updateAppSettings
     var dialog by remember { mutableStateOf<SettingsDialog?>(null) }
     val snackbar = remember { SnackbarHostState() }
     val context = LocalContext.current
     // The last crash report, if there is one (a few KB, read once).
     var crash by remember { mutableStateOf(app.palimpsest.CrashLog.read(context)) }
+    val biometrics by vm.biometricsOn.collectAsStateWithLifecycle()
+    val canBiometrics = remember { vm.biometricsSupport() != app.palimpsest.Biometrics.Support.NONE }
     val message = ui.info ?: ui.error
     LaunchedEffect(message) {
         if (message != null) {
@@ -410,62 +450,75 @@ private fun SettingsScreen(ui: UiState, withVault: Boolean, vm: AppViewModel, on
                         }
                     }
                 }
+                ValueRow(PaletteIcon, R.string.theme_own, stringResource(if (theme.css.isNotBlank()) R.string.bio_on else R.string.sync_off)) { themePage = true }
             }
 
-            GroupTitle(R.string.lock_title)
-            Group {
-                SwitchRow(Icons.Filled.Lock, R.string.lock_on_screen_off, null, values.lockOnScreenOff) {
-                    change(values.copy(lockOnScreenOff = it))
+            if (withVault) {
+                GroupTitle(R.string.lock_title)
+                Group {
+                    SwitchRow(Icons.Filled.Lock, R.string.lock_on_screen_off, null, values.lockOnScreenOff) {
+                        change(values.copy(lockOnScreenOff = it))
+                    }
+                    ValueRow(null, R.string.lock_idle, idleLabel(values.idleLockMinutes)) { dialog = SettingsDialog.IDLE }
+                    ValueRow(null, R.string.lock_background, backgroundLabel(values.backgroundLockSeconds)) {
+                        dialog = SettingsDialog.BACKGROUND
+                    }
+                    SwitchRow(null, R.string.lock_shake, R.string.lock_shake_hint, values.shakeLock) {
+                        change(values.copy(shakeLock = it))
+                    }
+                    SwitchRow(null, R.string.lock_volume, R.string.lock_volume_hint, values.volumeLock) {
+                        change(values.copy(volumeLock = it))
+                    }
                 }
-                ValueRow(null, R.string.lock_idle, idleLabel(values.idleLockMinutes)) { dialog = SettingsDialog.IDLE }
-                ValueRow(null, R.string.lock_background, backgroundLabel(values.backgroundLockSeconds)) {
-                    dialog = SettingsDialog.BACKGROUND
-                }
-                SwitchRow(null, R.string.lock_shake, R.string.lock_shake_hint, values.shakeLock) {
-                    change(values.copy(shakeLock = it))
-                }
-                SwitchRow(null, R.string.lock_volume, R.string.lock_volume_hint, values.volumeLock) {
-                    change(values.copy(volumeLock = it))
-                }
-            }
 
-            GroupTitle(R.string.editor_title)
-            Group {
-                SwitchRow(CodeIcon, R.string.hide_markdown, R.string.hide_markdown_hint, values.hideMarkdown) {
-                    change(values.copy(hideMarkdown = it))
+                GroupTitle(R.string.editor_title)
+                Group {
+                    SwitchRow(CodeIcon, R.string.hide_markdown, R.string.hide_markdown_hint, values.hideMarkdown) {
+                        change(values.copy(hideMarkdown = it))
+                    }
+                    SwitchRow(SwipeIcon, R.string.swipe_sections, R.string.swipe_sections_hint, values.swipeSections) {
+                        change(values.copy(swipeSections = it))
+                    }
                 }
-                SwitchRow(SwipeIcon, R.string.swipe_sections, R.string.swipe_sections_hint, values.swipeSections) {
-                    change(values.copy(swipeSections = it))
-                }
-            }
 
-            GroupTitle(R.string.privacy_title)
-            Group {
-                SwitchRow(ScreenshotIcon, R.string.allow_screenshots, R.string.allow_screenshots_hint, values.allowScreenshots) {
-                    change(values.copy(allowScreenshots = it))
+                GroupTitle(R.string.privacy_title)
+                Group {
+                    SwitchRow(ScreenshotIcon, R.string.allow_screenshots, R.string.allow_screenshots_hint, values.allowScreenshots) {
+                        change(values.copy(allowScreenshots = it))
+                    }
+                    SwitchRow(null, R.string.incognito_keyboard, R.string.incognito_keyboard_hint, values.incognitoKeyboard) {
+                        if (it) change(values.copy(incognitoKeyboard = true)) else dialog = SettingsDialog.INCOGNITO_OFF
+                    }
                 }
-                SwitchRow(null, R.string.incognito_keyboard, R.string.incognito_keyboard_hint, values.incognitoKeyboard) {
-                    if (it) change(values.copy(incognitoKeyboard = true)) else dialog = SettingsDialog.INCOGNITO_OFF
-                }
-            }
 
-            GroupTitle(R.string.clipboard_title)
-            Group {
-                SwitchRow(Icons.Filled.Edit, R.string.clipboard_clear, R.string.clipboard_clear_hint, values.clearClipboard) {
-                    change(values.copy(clearClipboard = it))
-                }
-                SwitchRow(null, R.string.clipboard_block, R.string.clipboard_hint, values.blockCopy) {
-                    change(values.copy(blockCopy = it))
+                GroupTitle(R.string.clipboard_title)
+                Group {
+                    SwitchRow(Icons.Filled.Edit, R.string.clipboard_clear, R.string.clipboard_clear_hint, values.clearClipboard) {
+                        change(values.copy(clearClipboard = it))
+                    }
+                    SwitchRow(null, R.string.clipboard_block, R.string.clipboard_hint, values.blockCopy) {
+                        change(values.copy(blockCopy = it))
+                    }
                 }
             }
 
             GroupTitle(R.string.transfer_title)
             Group {
-                ActionRow(UploadIcon, R.string.backup_all, R.string.backup_all_hint) { backupTo.launch("backup-$stamp.bin") }
+                if (withVault) ActionRow(UploadIcon, R.string.backup_all, R.string.backup_all_hint) { backupTo.launch("backup-$stamp.bin") }
                 ActionRow(DownloadIcon, R.string.import_vault, R.string.import_vault_hint) { importFrom.launch(arrayOf("*/*")) }
                 ActionRow(RestoreIcon, R.string.restore_all, R.string.restore_all_hint) { dialog = SettingsDialog.RESTORE }
-                ActionRow(Icons.Filled.AddCircle, R.string.merge_all, R.string.merge_all_hint) { dialog = SettingsDialog.MERGE }
-                ValueRow(Icons.Filled.Share, R.string.sync_title, ui.syncName ?: stringResource(R.string.sync_off)) { dialog = SettingsDialog.SYNC }
+                if (withVault) {
+                    ActionRow(Icons.Filled.AddCircle, R.string.merge_all, R.string.merge_all_hint) { dialog = SettingsDialog.MERGE }
+                    ValueRow(Icons.Filled.Share, R.string.sync_title, ui.syncName ?: stringResource(R.string.sync_off)) { dialog = SettingsDialog.SYNC }
+                }
+            }
+            if (!withVault) {
+                Text(
+                    stringResource(R.string.settings_locked),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
             }
 
             if (withVault) {
@@ -473,6 +526,11 @@ private fun SettingsScreen(ui: UiState, withVault: Boolean, vm: AppViewModel, on
                 GroupTitle(R.string.vault_settings)
                 Group {
                     ActionRow(Icons.Filled.Person, R.string.change_password, null) { dialog = SettingsDialog.CHANGE_PASSWORD }
+                    if (canBiometrics || biometrics) {
+                        ValueRow(KeyIcon, R.string.bio_title, stringResource(if (biometrics) R.string.bio_on else R.string.sync_off)) {
+                            dialog = SettingsDialog.BIOMETRICS
+                        }
+                    }
                     ActionRow(UploadIcon, R.string.export_vault, R.string.export_vault_hint) { dialog = SettingsDialog.EXPORT }
 
                     ActionRow(Icons.Filled.Create, R.string.md_export, R.string.md_export_hint) { dialog = SettingsDialog.MD_EXPORT }
@@ -525,6 +583,14 @@ private fun SettingsScreen(ui: UiState, withVault: Boolean, vm: AppViewModel, on
                 }
             },
             dismissButton = { TextButton(onClick = close) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
+    if (dialog == SettingsDialog.BIOMETRICS) {
+        BiometricsDialog(
+            on = biometrics,
+            onEnable = { close(); vm.enableBiometrics(context) },
+            onDisable = { close(); vm.disableBiometrics() },
+            onDismiss = close,
         )
     }
     if (dialog == SettingsDialog.CRASH) {
@@ -613,7 +679,7 @@ private fun SettingsScreen(ui: UiState, withVault: Boolean, vm: AppViewModel, on
             close()
             markdownTo.launch("notes-$stamp.zip")
         }, onDismiss = close)
-        SettingsDialog.CRASH, SettingsDialog.INCOGNITO_OFF, null -> Unit
+        SettingsDialog.CRASH, SettingsDialog.INCOGNITO_OFF, SettingsDialog.BIOMETRICS, null -> Unit
     }
 }
 
@@ -640,7 +706,7 @@ private fun GroupTitle(@StringRes text: Int) {
 
 @Composable
 private fun Group(content: @Composable ColumnScope.() -> Unit) {
-    Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
+    Surface(shape = rounded(24.dp), color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(vertical = 4.dp), content = content)
     }
 }
@@ -728,6 +794,30 @@ private fun ConfirmDialog(@StringRes text: Int, @StringRes confirm: Int, danger:
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+/**
+ * A fingerprint or a face for this vault. When it is on, nothing here says for which vault:
+ * the app does not know, and whoever opened this one must not learn that there is another.
+ */
+@Composable
+private fun BiometricsDialog(on: Boolean, onEnable: () -> Unit, onDisable: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(KeyIcon, null) },
+        title = { Text(stringResource(R.string.bio_title)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (on) Text(stringResource(R.string.bio_is_on), style = MaterialTheme.typography.bodyMedium)
+                Text(stringResource(R.string.bio_warning), style = MaterialTheme.typography.bodyMedium)
+            }
+        },
+        confirmButton = { TextButton(onClick = onEnable) { Text(stringResource(R.string.bio_enable)) } },
+        dismissButton = {
+            if (on) TextButton(onClick = onDisable) { Text(stringResource(R.string.turn_off), color = MaterialTheme.colorScheme.error) }
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+        },
     )
 }
 
@@ -902,7 +992,7 @@ private fun CrashDialog(report: String, onCopy: () -> Unit, onDelete: () -> Unit
             Column {
                 Text(stringResource(R.string.crash_report_explain), style = MaterialTheme.typography.bodyMedium)
                 Spacer(Modifier.height(12.dp))
-                Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                Surface(shape = rounded(12.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                     Text(
                         report,
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace),
