@@ -77,6 +77,17 @@ pub const T_PURGE_MODE: u8 = 0x41;
 /// settings TLV: locators of the vault to shred on next unlock (spec §10.1).
 pub const T_WIPE_TARGET: u8 = 0x45;
 
+/// settings TLV: the vault's own theme, UTF-8 CSS; empty = the app's usual look, absent = the
+/// theme of the whole app (spec §10). Its fonts are attachments of the settings entry.
+pub const T_THEME: u8 = 0x46;
+
+/// Room for the app's 32 K characters, whatever the script.
+pub const MAX_THEME_BYTES: usize = 128 * 1024;
+
+pub const MAX_FONT_BYTES: usize = 10 * 1024 * 1024;
+
+pub const MAX_FONTS: usize = 16;
+
 /// 16-byte object / entry / session id. Ord is unsigned lexicographic, as in the spec.
 pub type Id = [u8; 16];
 

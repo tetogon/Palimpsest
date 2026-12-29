@@ -1660,21 +1660,91 @@ impl Inner {
         if let Some(value) = value {
             unknown.push(Field { tag, value });
         }
-        let op = PutOp {
+        let op = self.settings_op(unknown);
+        self.commit(heap, cipher, op)
+    }
+
+    /// The next revision of the settings entry, with these fields.
+    fn settings_op(&mut self, unknown: Vec<Field>) -> Op {
+        let created_ms = self.put_head(&SETTINGS_ID).map(|p| p.created_ms).unwrap_or_else(now_ms);
+        Op::Put(PutOp {
             op_id: random_id(),
             hlc: self.next_hlc(),
             session_id: self.session_id,
             entry_id: SETTINGS_ID,
             supersedes: self.state.supersedes_for(&SETTINGS_ID, &self.ops),
             entry_type: ENTRY_SETTINGS,
-            created_ms: prev.as_ref().map(|p| p.created_ms).unwrap_or_else(now_ms),
+            created_ms,
             diary_date: None,
             title: String::new(),
             body: String::new(),
             tags: Vec::new(),
             unknown,
+        })
+    }
+
+    pub fn theme(&self) -> Option<String> {
+        String::from_utf8(self.setting(T_THEME)?.clone()).ok()
+    }
+
+    pub fn set_theme(&mut self, heap: &Heap, cipher: &BlockCipher, css: Option<&str>) -> Result<()> {
+        self.keys()?;
+        if css.is_some_and(|c| c.len() > MAX_THEME_BYTES) {
+            return Err(CoreError::Invalid("theme is too large".into()));
+        }
+        if self.theme().as_deref() == css {
+            return Ok(());
+        }
+        self.set_setting(heap, cipher, T_THEME, css.map(|c| c.as_bytes().to_vec()))
+    }
+
+    pub fn fonts(&self) -> Vec<AttachmentInfo> {
+        self.put_head(&SETTINGS_ID).map(infos).unwrap_or_default()
+    }
+
+    /// Keeps a font file in the vault, as an attachment of the settings entry (spec §10).
+    pub fn add_font(&mut self, heap: &Heap, cipher: &BlockCipher, name: &str, data: &[u8]) -> Result<AttachmentInfo> {
+        self.keys()?;
+        if data.is_empty() || data.len() > MAX_FONT_BYTES {
+            return Err(CoreError::Invalid("font is empty or too large".into()));
+        }
+        let mut unknown = self.put_head(&SETTINGS_ID).map(|p| p.unknown.clone()).unwrap_or_default();
+        if attachment::refs(&unknown).count() >= MAX_FONTS {
+            return Err(CoreError::Invalid("too many fonts".into()));
+        }
+        let seed = random_id();
+        let blobs = self.seal_blob(cipher, seed, data)?;
+        let r = AttachmentRef {
+            seed,
+            parts: attachment::parts_for(data.len()),
+            size: data.len() as u64,
+            mime: "font/sfnt".to_owned(),
+            thumb: None,
+            duration_ms: 0,
+            width: 0,
+            height: 0,
+            name: clean_name(name),
         };
-        self.commit(heap, cipher, Op::Put(op))
+        unknown.push(r.field());
+        let op = self.settings_op(unknown);
+        self.commit_with_blobs(heap, cipher, vec![op], blobs)?;
+        Ok(info(&r))
+    }
+
+    pub fn remove_font(&mut self, heap: &Heap, cipher: &BlockCipher, seed: Id) -> Result<()> {
+        self.keys()?;
+        let Some(prev) = self.put_head(&SETTINGS_ID) else { return Ok(()) };
+        let unknown: Vec<Field> = prev
+            .unknown
+            .iter()
+            .filter(|f| f.tag != T_ATTACHMENT || AttachmentRef::decode(&f.value).map(|r| r.seed) != Some(seed))
+            .cloned()
+            .collect();
+        if unknown.len() == prev.unknown.len() {
+            return Ok(());
+        }
+        let op = self.settings_op(unknown);
+        self.commit(heap, cipher, op)
     }
 
     /// Session-end chaff, then key wipe. Idempotent.
@@ -1715,7 +1785,7 @@ impl Inner {
     /// Copies every entry and folder of `src` into this vault (spec §11.7). An entry is taken
     /// when it is new here or its latest revision in `src` is newer; it then replaces the
     /// local one whole. Only latest revisions travel: no history, no deletions. Attachments are
-    /// re-encrypted under this vault's keys. Settings (purge mode, wipe rule) stay behind.
+    /// re-encrypted under this vault's keys. Settings (purge mode, wipe rule, theme) stay behind.
     /// Returns how many entries were taken.
     pub fn import_from(&mut self, heap: &Heap, cipher: &BlockCipher, src: &mut Inner, src_heap: &Heap, src_cipher: &BlockCipher) -> Result<u32> {
         self.keys()?;
@@ -2476,6 +2546,33 @@ impl Session {
 
     pub fn purge_mode(&self) -> Result<PurgeMode> {
         Ok(guard(&self.inner)?.purge_mode())
+    }
+
+    /// The vault's own theme (CSS); None when it goes with the whole app's.
+    pub fn theme(&self) -> Result<Option<String>> {
+        Ok(guard(&self.inner)?.theme())
+    }
+
+    pub fn set_theme(&self, css: Option<String>) -> Result<()> {
+        let heap = guard(&self.shared.heap)?;
+        guard(&self.inner)?.set_theme(&heap, &self.shared.cipher, css.as_deref())
+    }
+
+    /// Font files kept in the vault for its theme; [Session::attachment_data] reads one.
+    pub fn fonts(&self) -> Result<Vec<AttachmentInfo>> {
+        Ok(guard(&self.inner)?.fonts())
+    }
+
+    pub fn add_font(&self, name: String, data: Vec<u8>) -> Result<AttachmentInfo> {
+        let data = Zeroizing::new(data);
+        let heap = guard(&self.shared.heap)?;
+        guard(&self.inner)?.add_font(&heap, &self.shared.cipher, &name, &data)
+    }
+
+    pub fn remove_font(&self, font_id: String) -> Result<()> {
+        let seed = id_arg(&font_id)?;
+        let heap = guard(&self.shared.heap)?;
+        guard(&self.inner)?.remove_font(&heap, &self.shared.cipher, seed)
     }
 
     /// Re-reads the vault after [crate::Container::merge_from] added blocks to the file.

@@ -2094,3 +2094,67 @@ fn a_quick_key_dies_with_its_vault_and_fires_the_wipe_rule() {
     e.lock().unwrap();
     assert!(titles(&c.unlock_with(empty).unwrap().unwrap()).is_empty());
 }
+
+#[test]
+fn a_theme_and_its_fonts_belong_to_one_vault() {
+    use crate::session::PurgeMode;
+    let f = Fixture::new();
+    let c = f.open();
+    two_vaults(&c);
+    let font: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+    let r = unlock(&c, "R").unwrap();
+    assert_eq!(r.theme().unwrap(), None);
+    r.set_theme(Some(":root { --font: \"Lora\" }".into())).unwrap();
+    let id = r.add_font("Lora".into(), font.clone()).unwrap().attachment_id;
+    // The other settings and the theme leave each other alone.
+    r.set_purge_mode(PurgeMode::Manual).unwrap();
+    assert!(r.add_font("empty".into(), vec![]).is_err());
+    assert!(r.set_theme(Some("x".repeat(MAX_THEME_BYTES + 1))).is_err());
+    assert_eq!(titles(&r), ["secret"], "not an entry");
+    r.lock().unwrap();
+
+    let c = f.open();
+    let d = unlock(&c, "D").unwrap();
+    assert_eq!((d.theme().unwrap(), d.fonts().unwrap().len()), (None, 0));
+    assert!(d.attachment_data(id.clone()).is_err());
+    d.lock().unwrap();
+    let r = unlock(&c, "R").unwrap();
+    assert_eq!(r.theme().unwrap().unwrap(), ":root { --font: \"Lora\" }");
+    assert_eq!(r.purge_mode().unwrap(), PurgeMode::Manual);
+    let fonts = r.fonts().unwrap();
+    assert_eq!((fonts.len(), fonts[0].name.as_str(), fonts[0].attachment_id.as_str()), (1, "Lora", id.as_str()));
+    assert_eq!(r.attachment_data(id.clone()).unwrap(), font);
+    c.reclaim_space(r.clone()).unwrap();
+    assert_eq!(r.attachment_data(id.clone()).unwrap(), font);
+
+    // The usual look is a choice of its own; no theme at all is another.
+    r.set_theme(Some(String::new())).unwrap();
+    assert_eq!(r.theme().unwrap().as_deref(), Some(""));
+    r.set_theme(None).unwrap();
+    assert_eq!(r.theme().unwrap(), None);
+    r.set_purge_mode(PurgeMode::Immediate).unwrap();
+    r.remove_font(id.clone()).unwrap();
+    assert!(r.fonts().unwrap().is_empty());
+    assert!(r.attachment_data(id).is_err());
+}
+
+#[test]
+fn fonts_are_limited_and_reach_another_device() {
+    let f = Fixture::new();
+    f.open();
+    let (pa, a) = device(&f, "a.bin");
+    let s = create(&a, "p");
+    for i in 0..MAX_FONTS {
+        s.add_font(format!("F{i}"), vec![i as u8 + 1; 5_000]).unwrap();
+    }
+    assert!(s.add_font("one more".into(), vec![1; 10]).is_err());
+    s.set_theme(Some("h1 { color: red }".into())).unwrap();
+    s.lock().unwrap();
+    let (_, b) = device(&f, "b.bin");
+    b.merge_from(pa, u32::MAX).unwrap();
+    let s = unlock(&b, "p").unwrap();
+    assert_eq!(s.theme().unwrap().as_deref(), Some("h1 { color: red }"));
+    for (i, x) in s.fonts().unwrap().into_iter().enumerate() {
+        assert_eq!(s.attachment_data(x.attachment_id).unwrap(), vec![i as u8 + 1; 5_000]);
+    }
+}
