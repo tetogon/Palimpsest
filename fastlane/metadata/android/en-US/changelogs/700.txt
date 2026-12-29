@@ -1,0 +1,5 @@
+Themes: tap what to change and pick its colours, corners, size and font, or write CSS. Fonts from files. Every vault can have its own.
+Fingerprint or face for one vault, off by default.
+Notes and folders as one list, as in a file manager.
+Save photos and videos from a note to the phone.
+Without a password the settings no longer let anyone change locking, privacy, backup or sync.
