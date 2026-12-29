@@ -108,13 +108,13 @@ fn run_vault(data: &[u8]) -> Option<usize> {
     }
     src_heap.append(&blocks).ok()?;
     let nonces = src_heap.read_nonces().ok()?;
-    let mut src_inner = Inner::load(&src_heap, &src_cipher, [1; 16], 0, src_key, &nonces).ok()?;
+    let mut src_inner = Inner::load(&src_heap, &src_cipher, [1; 16], ([1; 16], 0), src_key, &nonces).ok()?;
 
     // The import path: everything the file holds goes into another, empty vault.
     let (dst_heap, dst_cipher) = dst.heap(0x22);
     dst_heap.append(&[dst_cipher.chaff()]).ok()?;
     let dst_nonces = dst_heap.read_nonces().ok()?;
-    let mut dst_inner = Inner::load(&dst_heap, &dst_cipher, [2; 16], 0, Key::from_bytes(&[9; KEY_LEN]), &dst_nonces).ok()?;
+    let mut dst_inner = Inner::load(&dst_heap, &dst_cipher, [2; 16], ([2; 16], 0), Key::from_bytes(&[9; KEY_LEN]), &dst_nonces).ok()?;
     let _ = dst_inner.import_from(&dst_heap, &dst_cipher, &mut src_inner, &src_heap, &src_cipher);
     read_everything(&session(dst_heap, dst_cipher, dst_inner));
 
@@ -128,7 +128,7 @@ fn run_vault(data: &[u8]) -> Option<usize> {
 
 fn session(heap: Heap, cipher: BlockCipher, inner: Inner) -> Session {
     let salt = heap.read_salt().unwrap_or_default();
-    Session { shared: Arc::new(Shared { heap: Mutex::new(heap), cipher, salt }), inner: Mutex::new(inner) }
+    Session { shared: Arc::new(Shared { heap: Mutex::new(heap), cipher, salt }), inner: Mutex::new(inner), rule_fired: false }
 }
 
 /// Every read the app does; returns how many entries are listed.

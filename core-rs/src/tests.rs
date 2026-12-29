@@ -2019,3 +2019,78 @@ fn a_read_only_entry_keeps_its_text_and_attachments() {
     let e = s.entry(id).unwrap().unwrap();
     assert_eq!((e.body.as_str(), e.pinned, e.attachments.len()), ("changed", true, 1));
 }
+
+#[test]
+fn a_quick_key_opens_its_vault_until_the_password_changes() {
+    let f = Fixture::new();
+    let c = f.open();
+    two_vaults(&c);
+    let old_wrap: Vec<Vec<u8>> = {
+        let pk = PasswordKeys::of("R", &Heap::new(&f.path).read_salt().unwrap()).unwrap();
+        blocks_of(&f.path).into_iter().filter(|b| locator::matches(&pk.loc, &b[..NONCE_LEN])).collect()
+    };
+    let r = unlock(&c, "R").unwrap();
+    let before = blocks_of(&f.path);
+    let key = r.quick_key().unwrap();
+    assert_eq!(blocks_of(&f.path), before, "making a quick key leaves no trace in the container");
+    r.lock().unwrap();
+    assert!(r.quick_key().is_err());
+
+    // After a restart, and on after the vault was written to and its space reclaimed.
+    let c = f.open();
+    let r = c.unlock_with(key.clone()).unwrap().unwrap();
+    assert_eq!(titles(&r), ["secret"]);
+    r.save(None, EntryKind::Note, None, "more".into(), "".into()).unwrap();
+    c.reclaim_space(r.clone()).unwrap();
+    assert_eq!(r.quick_key().unwrap(), key);
+    r.lock().unwrap();
+    assert_eq!(titles(&c.unlock_with(key.clone()).unwrap().unwrap()).len(), 2);
+
+    // It goes with the password it was made under, even if the old KEYWRAP comes back.
+    let r = unlock(&c, "R").unwrap();
+    assert_eq!(c.change_password(r.clone(), "R".into(), None, "R2".into(), None).unwrap(), ChangePasswordResult::Changed);
+    let new_key = r.quick_key().unwrap();
+    r.lock().unwrap();
+    assert!(c.unlock_with(key.clone()).unwrap().is_none());
+    Heap::new(&f.path).append(&old_wrap).unwrap();
+    let c = f.open();
+    assert!(c.unlock_with(key.clone()).unwrap().is_none(), "revoked");
+    assert_eq!(titles(&c.unlock_with(new_key).unwrap().unwrap()).len(), 2);
+    assert!(c.unlock_with(key[1..].to_vec()).is_err());
+
+    // Another container.
+    let g = Fixture::new();
+    assert!(g.open().unlock_with(key).unwrap().is_none());
+}
+
+#[test]
+fn a_quick_key_dies_with_its_vault_and_fires_the_wipe_rule() {
+    let f = Fixture::new();
+    let c = f.open();
+    two_vaults(&c);
+    let r = unlock(&c, "R").unwrap();
+    let real = r.quick_key().unwrap();
+    r.lock().unwrap();
+    let d = unlock(&c, "D").unwrap();
+    let decoy = d.quick_key().unwrap();
+    assert!(!d.rule_fired());
+    c.arm_wipe(d.clone(), "R".into(), None).unwrap();
+    d.lock().unwrap();
+
+    let d = c.unlock_with(decoy.clone()).unwrap().unwrap();
+    assert!(d.rule_fired() && !d.wipe_armed().unwrap());
+    assert_eq!(titles(&d), ["groceries"]);
+    assert!(c.unlock_with(real).unwrap().is_none());
+    assert!(unlock(&c, "R").is_none());
+    d.lock().unwrap();
+    let d = c.unlock_with(decoy.clone()).unwrap().unwrap();
+    assert!(!d.rule_fired());
+    c.delete_vault(d).unwrap();
+    assert!(c.unlock_with(decoy).unwrap().is_none());
+
+    // A vault nothing was ever written to opens too.
+    let e = create(&c, "E");
+    let empty = e.quick_key().unwrap();
+    e.lock().unwrap();
+    assert!(titles(&c.unlock_with(empty).unwrap().unwrap()).is_empty());
+}

@@ -2,7 +2,7 @@
 
 use crate::attachment::{self, AttachmentRef};
 use crate::chaff;
-use crate::container::{append_shuffled, chaff_blocks, guard, CoreError, Result, Shared};
+use crate::container::{append_shuffled, chaff_blocks, guard, CoreError, QuickKey, Result, Shared};
 use crate::crypto::{self, Key};
 use crate::format::*;
 use crate::frame::{Assembler, Frame, Kind};
@@ -428,6 +428,8 @@ pub(crate) fn fold(s: &str) -> String {
 pub struct Session {
     pub(crate) shared: Arc<Shared>,
     pub(crate) inner: Mutex<Inner>,
+    /// A wipe rule (spec §10.1) fired as this session was opened.
+    pub(crate) rule_fired: bool,
 }
 
 pub(crate) struct Inner {
@@ -438,6 +440,8 @@ pub(crate) struct Inner {
     pub vault_id: Id,
     /// Heap index of this vault's KEYWRAP block.
     pub keywrap_index: u32,
+    /// The id its frame carries, which a REVOKE_KEYWRAP names.
+    pub keywrap_id: Id,
     session_id: Id,
     ops: HashMap<Id, Op>,
     op_blocks: HashMap<Id, Vec<u32>>,
@@ -657,7 +661,9 @@ impl Inner {
         Ok(assembler.complete().into_iter().filter_map(|obj| RevokeOp::decode(obj.object_id, &obj.data)).map(|r| r.keywrap_id).collect())
     }
 
-    pub fn load(heap: &Heap, cipher: &BlockCipher, vault_id: Id, keywrap_index: u32, v: Key, nonces: &[Nonce]) -> Result<Inner> {
+    /// `keywrap`: id and heap index of the KEYWRAP that opened the vault.
+    pub fn load(heap: &Heap, cipher: &BlockCipher, vault_id: Id, keywrap: (Id, u32), v: Key, nonces: &[Nonce]) -> Result<Inner> {
+        let (keywrap_id, keywrap_index) = keywrap;
         let keys = VaultKeys::derive(&v);
 
         let mut meta = Vec::new();
@@ -702,6 +708,7 @@ impl Inner {
             v: Some(v),
             vault_id,
             keywrap_index,
+            keywrap_id,
             session_id: random_id(),
             ops,
             op_blocks,
@@ -1600,7 +1607,7 @@ impl Inner {
     pub fn reload(&mut self, heap: &Heap, cipher: &BlockCipher) -> Result<u32> {
         let v = self.v.as_ref().ok_or(CoreError::Locked)?.duplicate();
         let nonces = heap.read_nonces()?;
-        let mut fresh = Inner::load(heap, cipher, self.vault_id, self.keywrap_index, v, &nonces)?;
+        let mut fresh = Inner::load(heap, cipher, self.vault_id, (self.keywrap_id, self.keywrap_index), v, &nonces)?;
         fresh.session_id = self.session_id;
         fresh.last_hlc = fresh.last_hlc.max(self.last_hlc);
         fresh.born = std::mem::take(&mut self.born);
@@ -1609,6 +1616,17 @@ impl Inner {
         let healed = fresh.healed;
         *self = fresh;
         Ok(healed)
+    }
+
+    /// See [Session::quick_key].
+    pub fn quick_key(&self, heap: &Heap) -> Result<Vec<u8>> {
+        let v = self.v.as_ref().ok_or(CoreError::Locked)?.duplicate();
+        // The password was changed on another device meanwhile: what this would give opens nothing.
+        if self.revoked.contains(&self.keywrap_id) {
+            return Err(CoreError::Invalid("the password was changed elsewhere".into()));
+        }
+        let nonce: Nonce = heap.read_block(self.keywrap_index)?[..NONCE_LEN].try_into().expect("nonce length");
+        Ok(QuickKey { v, vault_id: self.vault_id, keywrap_id: self.keywrap_id, nonce }.encode())
     }
 
     fn setting(&self, tag: u8) -> Option<&Vec<u8>> {
@@ -2435,6 +2453,20 @@ impl Session {
         let id = id_arg(&entry_id)?;
         let heap = guard(&self.shared.heap)?;
         guard(&self.inner)?.delete(&heap, &self.shared.cipher, id)
+    }
+
+    /// Opens this vault without its password and key file ([crate::Container::unlock_with]),
+    /// for as long as the password stays the same (spec §10.2). It holds the vault key: the
+    /// app keeps it only sealed under a key the phone gives out for a fingerprint or a face.
+    pub fn quick_key(&self) -> Result<Vec<u8>> {
+        let heap = guard(&self.shared.heap)?;
+        guard(&self.inner)?.quick_key(&heap)
+    }
+
+    /// True if opening this session destroyed another vault. The app then forgets the sealed
+    /// quick key, which may be that vault's; it is not for showing.
+    pub fn rule_fired(&self) -> bool {
+        self.rule_fired
     }
 
     /// True if the next unlock of this vault will shred another one.

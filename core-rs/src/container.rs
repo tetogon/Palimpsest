@@ -175,6 +175,43 @@ struct Keywrap {
     v: Key,
 }
 
+/// What opens a vault without its password (spec §10.2): V, the vault's id, and the KEYWRAP
+/// it stands in for, by its nonce (the block is still in the file, not shredded) and its id
+/// (the vault's log has not revoked it).
+pub(crate) struct QuickKey {
+    pub v: Key,
+    pub vault_id: Id,
+    pub keywrap_id: Id,
+    pub nonce: Nonce,
+}
+
+impl QuickKey {
+    const LEN: usize = KEY_LEN + 16 + 16 + NONCE_LEN;
+
+    pub fn encode(&self) -> Vec<u8> {
+        // Sized at once: growing would leave copies of V behind.
+        let mut out = Vec::with_capacity(Self::LEN);
+        out.extend_from_slice(self.v.bytes());
+        out.extend_from_slice(&self.vault_id);
+        out.extend_from_slice(&self.keywrap_id);
+        out.extend_from_slice(&self.nonce);
+        out
+    }
+
+    fn decode(b: &[u8]) -> Option<QuickKey> {
+        if b.len() != Self::LEN {
+            return None;
+        }
+        let ids = &b[KEY_LEN..];
+        Some(QuickKey {
+            v: Key::from_bytes(&b[..KEY_LEN]),
+            vault_id: ids[..16].try_into().ok()?,
+            keywrap_id: ids[16..32].try_into().ok()?,
+            nonce: ids[32..].try_into().ok()?,
+        })
+    }
+}
+
 /// Appends in random order so position never separates chaff from data. Returns each input's index.
 pub(crate) fn append_shuffled(heap: &Heap, blocks: Vec<Vec<u8>>) -> Result<Vec<u32>> {
     let mut order: Vec<usize> = (0..blocks.len()).collect();
@@ -200,12 +237,12 @@ fn now_hlc() -> u64 {
     ms << 16
 }
 
-fn keywrap_block(cipher: &BlockCipher, pk: &PasswordKeys, vault_id: &Id, v: &Key) -> Vec<u8> {
+fn keywrap_block(cipher: &BlockCipher, pk: &PasswordKeys, keywrap_id: Id, vault_id: &Id, v: &Key) -> Vec<u8> {
     let mut data = Zeroizing::new(Vec::with_capacity(16 + KEY_LEN + 8));
     data.extend_from_slice(vault_id);
     data.extend_from_slice(v.bytes());
     data.extend_from_slice(&now_hlc().to_le_bytes());
-    let frame = Frame { kind: Kind::Keywrap, object_id: random_id(), part_index: 0, part_count: 1, data };
+    let frame = Frame { kind: Kind::Keywrap, object_id: keywrap_id, part_index: 0, part_count: 1, data };
     cipher.seal(&pk.wrap, &locator::nonce(&pk.loc), &frame.encode())
 }
 
@@ -257,13 +294,13 @@ fn shred(heap: &Heap, cipher: &BlockCipher, locators: &[&Key], extra: &[u32]) ->
 /// Writes a KEYWRAP for a new vault key and loads the new, empty vault.
 fn new_vault(heap: &Heap, cipher: &BlockCipher, pk: &PasswordKeys) -> Result<Inner> {
     let v = Key::random();
-    let mut batch = vec![keywrap_block(cipher, pk, &random_id(), &v)];
+    let mut batch = vec![keywrap_block(cipher, pk, random_id(), &random_id(), &v)];
     batch.extend(chaff_blocks(cipher, chaff::on_commit(1)));
     append_shuffled(heap, batch)?;
     drop(v);
     let nonces = heap.read_nonces()?;
     let kw = find_keywrap(heap, cipher, pk, &nonces)?.ok_or_else(|| CoreError::Io("new vault not found".into()))?;
-    Inner::load(heap, cipher, kw.vault_id, kw.block_index, kw.v, &nonces)
+    Inner::load(heap, cipher, kw.vault_id, (kw.keywrap_id, kw.block_index), kw.v, &nonces)
 }
 
 impl Container {
@@ -273,7 +310,20 @@ impl Container {
     }
 
     fn session(&self, inner: Inner) -> Arc<Session> {
-        Arc::new(Session { shared: self.shared.clone(), inner: Mutex::new(inner) })
+        Arc::new(Session { shared: self.shared.clone(), inner: Mutex::new(inner), rule_fired: false })
+    }
+
+    /// The last steps of every unlock, whatever opened the vault: an armed wipe rule (spec
+    /// §10.1) fires and removes itself, old trash is emptied.
+    fn opened(&self, heap: &Heap, mut inner: Inner) -> Result<Arc<Session>> {
+        let cipher = &self.shared.cipher;
+        let target = inner.wipe_target();
+        if let Some(target) = &target {
+            shred(heap, cipher, &target.iter().collect::<Vec<_>>(), &[])?;
+            inner.set_wipe_target(heap, cipher, None)?;
+        }
+        inner.purge_expired_trash(heap, cipher, now_hlc() >> 16)?;
+        Ok(Arc::new(Session { shared: self.shared.clone(), inner: Mutex::new(inner), rule_fired: target.is_some() }))
     }
 }
 
@@ -319,7 +369,7 @@ impl Container {
         let mut erase = Vec::new();
         let mut inner: Option<Inner> = None;
         for group in vaults {
-            let mut loaded = Inner::load(&heap, cipher, group[0].vault_id, group[0].block_index, group[0].v.duplicate(), &nonces)?;
+            let mut loaded = Inner::load(&heap, cipher, group[0].vault_id, (group[0].keywrap_id, group[0].block_index), group[0].v.duplicate(), &nonces)?;
             // A revoked KEYWRAP brought back by a merge or an old block (spec §11.3 step 7) is
             // erased; the password opens a vault only through one that is not revoked.
             let (revoked, live): (Vec<&Keywrap>, Vec<&Keywrap>) = group.iter().partition(|k| loaded.revoked.contains(&k.keywrap_id));
@@ -328,6 +378,7 @@ impl Container {
             match inner.as_mut() {
                 None => {
                     loaded.keywrap_index = kw.block_index;
+                    loaded.keywrap_id = kw.keywrap_id;
                     inner = Some(loaded);
                 }
                 Some(main) => {
@@ -342,13 +393,26 @@ impl Container {
         if !erase.is_empty() {
             heap.overwrite(&erase.iter().map(|&i| (i, cipher.shredded(&nonces[i as usize]))).collect::<Vec<_>>())?;
         }
-        let Some(mut inner) = inner else { return Ok(None) };
-        if let Some(target) = inner.wipe_target() {
-            shred(&heap, cipher, &target.iter().collect::<Vec<_>>(), &[])?;
-            inner.set_wipe_target(&heap, cipher, None)?;
+        inner.map(|inner| self.opened(&heap, inner)).transpose()
+    }
+
+    /// Opens the vault a [Session::quick_key] was taken from, without its password (spec
+    /// §10.2). The key stands in for the KEYWRAP it was made with and is worth no more than
+    /// it: None once that one is gone or revoked (the password was changed, the vault deleted
+    /// or destroyed, another container restored). Everything else is as in [Container::unlock].
+    pub fn unlock_with(&self, quick_key: Vec<u8>) -> Result<Option<Arc<Session>>> {
+        let quick_key = Zeroizing::new(quick_key);
+        let Some(q) = QuickKey::decode(&quick_key) else {
+            return Err(CoreError::Invalid("bad quick key".into()));
+        };
+        let heap = guard(&self.shared.heap)?;
+        let nonces = heap.read_nonces()?;
+        let Some(index) = nonces.iter().position(|n| *n == q.nonce) else { return Ok(None) };
+        let inner = Inner::load(&heap, &self.shared.cipher, q.vault_id, (q.keywrap_id, index as u32), q.v, &nonces)?;
+        if inner.revoked.contains(&q.keywrap_id) {
+            return Ok(None);
         }
-        inner.purge_expired_trash(&heap, cipher, now_hlc() >> 16)?;
-        Ok(Some(self.session(inner)))
+        Ok(Some(self.opened(&heap, inner)?))
     }
 
     /// None if the password already opens a vault (spec §11.2).
@@ -413,7 +477,7 @@ impl Container {
         let Some(kw) = find_keywrap(&src_heap, &src_cipher, &PasswordKeys::derive(&password, kf.as_deref(), &src_salt)?, &src_nonces)? else {
             return Ok(ImportResult::NotFound);
         };
-        let mut src = Inner::load(&src_heap, &src_cipher, kw.vault_id, kw.block_index, kw.v, &src_nonces)?;
+        let mut src = Inner::load(&src_heap, &src_cipher, kw.vault_id, (kw.keywrap_id, kw.block_index), kw.v, &src_nonces)?;
 
         let pk = self.derive(&password, keyfile)?;
         let heap = guard(&self.shared.heap)?;
@@ -425,7 +489,7 @@ impl Container {
                 let entries = match open {
                     Some(s) => guard(&s.inner)?.import_from(&heap, cipher, &mut src, &src_heap, &src_cipher)?,
                     None => {
-                        let mut dst = Inner::load(&heap, cipher, local.vault_id, local.block_index, local.v, &nonces)?;
+                        let mut dst = Inner::load(&heap, cipher, local.vault_id, (local.keywrap_id, local.block_index), local.v, &nonces)?;
                         let n = dst.import_from(&heap, cipher, &mut src, &src_heap, &src_cipher)?;
                         dst.close(&heap, cipher)?;
                         n
@@ -471,10 +535,12 @@ impl Container {
         if find_keywrap(&heap, cipher, &new_pk, &nonces)?.is_some() {
             return Ok(ChangePasswordResult::PasswordTaken);
         }
-        let block = keywrap_block(cipher, &new_pk, &inner.vault_id, &kw.v);
+        let keywrap_id = random_id();
+        let block = keywrap_block(cipher, &new_pk, keywrap_id, &inner.vault_id, &kw.v);
         let positions = inner.append_with_revoke(&heap, cipher, kw.keywrap_id, vec![block])?;
         heap.overwrite(&[(kw.block_index, cipher.shredded(&nonces[kw.block_index as usize]))])?;
         inner.keywrap_index = positions[0];
+        inner.keywrap_id = keywrap_id;
         Ok(ChangePasswordResult::Changed)
     }
 
