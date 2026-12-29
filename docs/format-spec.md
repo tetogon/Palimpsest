@@ -531,16 +531,24 @@ growth. The parameters were picked by simulating a distinguisher (§12, T5,
 | 0x41 | `purge_mode`: immediate / manual | immediate |
 | 0x42 | reserved (sync settings live on each device, §7.3) | — |
 | 0x43 | `autolock_s` | 60 |
-| 0x44 | `biometric`: whether biometric unlock is allowed | off |
+| 0x44 | reserved (was planned for biometrics, which needs nothing in the vault, §10.2) | — |
 | 0x45 | `wipe_target`: locators of the vault to destroy at the next unlock (§10.1) | none |
+| 0x46 | `theme`: the vault's own theme, CSS in UTF-8, ≤ 128 KiB; empty = the app's usual look | none: the whole app's theme |
+| 0x09 | a font file for the theme, repeatable (≤ 16, ≤ 10 MiB each): an attachment (§6.4) with its name | — |
 
 The settings are an entry with `entry_id = 00…00` and `entry_type = 0xFF`; it is not shown in
 the list of entries.
 
+The app never takes a vault's theme or fonts outside the container by itself: the unlock screen
+gets them only when the user asks for that. Settings changed on two devices apart are not merged field by field: the
+latest revision wins whole, theme and fonts included.
+
 **Outside the vaults** (in the app's ordinary settings) anything that depends on the number of
 vaults or their properties MUST NOT be kept. Allowed: the language, the theme of the unlock
-screen, a counter of failed attempts, one biometric wrap (§10.2), the lock delays, the sync
-document (§7.3).
+screen and of vaults without their own (its CSS and font files), a counter of failed attempts,
+one biometric wrap (§10.2), the lock delays, the sync document (§7.3). Changing those that weaken the protection (locking, screenshots, keyboard,
+clipboard), copying the container out and choosing the sync document need an open vault, no
+matter which.
 
 ### 10.1 wipe_target: "on opening, destroy another vault"
 
@@ -576,13 +584,37 @@ everything wiped back from the remote copy.
 From the open vault: overwrite in place every block matching its `K_meta_loc`, `K_blob_loc`,
 `K_pad_loc`, and its KEYWRAP block, then close the session.
 
-### 10.2 Biometrics (planned)
+### 10.2 Biometrics
 
-An Android Keystore key (`BIOMETRIC_STRONG`, `setInvalidatedByBiometricEnrollment(true)`)
-wraps the `V` of **exactly one** vault. The wrap lies outside the container, and its presence
-says only "biometrics is on". The app does not know which vault is the decoy, so the technical
-rule is "at most one vault"; the interface strongly suggests the decoy. Turning biometrics on
-for another vault erases the previous wrap.
+A fingerprint or a face opens **at most one** vault. What it opens it with is the quick key:
+
+```
+quick_key = V[32] ‖ vault_id[16] ‖ keywrap_id[16] ‖ keywrap_nonce[24]
+```
+
+`keywrap_id` and `keywrap_nonce` are those of the KEYWRAP the vault is opened by now. The
+quick key stands in for that KEYWRAP and is worth no more than it. It opens the vault only if
+
+1. a block with exactly that nonce is in the file (shredding, §8.2, changes the locator), and
+2. the vault's log does not revoke `keywrap_id` (§11.4).
+
+So it dies with a password change, here or on another device after a sync, with the vault, and
+with the container. Everything after that is an ordinary unlock: a `wipe_target` rule fires,
+old trash is emptied. Making a quick key writes nothing into the container.
+
+The app keeps it outside the container in one file, sealed with AES-256-GCM under an Android
+Keystore key that needs a strong (class 3) biometric check for every use and is destroyed when
+a fingerprint or a face is added to the phone
+(`setInvalidatedByBiometricEnrollment(true)`). The file's presence says only "biometrics is
+on". The app MUST NOT keep or show which vault it is for; the settings of every open vault say
+the same. Turning it on for another vault replaces the file and the Keystore key.
+
+Since the app does not know the vault, it forgets the quick key, Keystore key first, whenever
+the vault may be affected: a password change, deleting any vault, restoring a container, a
+`wipe_target` rule fired by a password unlock. The last matters most: `V` of the destroyed
+vault would still read an earlier copy of the file. When the rule is fired by a biometric
+unlock, the quick key belongs to the vault that was opened, not to the destroyed one, and
+stays.
 
 ## 11. Procedures
 

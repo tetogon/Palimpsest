@@ -67,6 +67,10 @@ anyone holding the file:
   both directions as a list or a graph), backlinks, and a graph of links where folders are
   squares. In the graph you drag one entry onto another to link them, and again to unlink.
 - Folders inside folders to any depth, tags, pins, colours, and a trash with 30-day expiry.
+  Notes show as cards or, as in a file manager, as one list of folders and notes.
+- Your own theme, a different one for every vault if you like: tap what to change and pick its
+  colours, corners, size and font (yours too, `.ttf` or `.otf`), or write it all as CSS
+  ([how](docs/themes.md)).
 - Search runs inside the Rust core. Results from every section come in one list, each with
   the text around the match, and can be narrowed to one section or to a folder with its
   subfolders. `#tag` filters, and search inside an entry that fades everything but the matches.
@@ -94,6 +98,9 @@ anyone holding the file:
   its provider allows writing in place. Photos, files and tags added to one entry on two phones
   are all kept. "Merge with a copy" does the same once, by hand.
 - Export of one vault as Markdown files in a ZIP, unencrypted, behind a clear warning.
+- Fingerprint or face for one vault, off by default (Android 9 and later). A second one
+  would tell how many vaults there are. A finger can be pressed to the sensor by force, so
+  use it for a vault you can afford to show, not for a hidden one (threat model, R16).
 
 **Android hygiene**
 - No `INTERNET` permission. No WebView: Markdown is rendered natively.
@@ -103,6 +110,9 @@ anyone holding the file:
   settings for a keyboard that should learn your words; password fields keep it. "Share",
   "Translate" and web search are removed from the text selection menu. Copied text is marked
   sensitive and cleared after 60 s, or copying can be turned off entirely.
+- Without a password the settings offer only the theme, restoring, importing and help. Locking,
+  privacy, backup and sync need an open vault. Any vault will do, a new one too: the app
+  cannot tell them apart (threat model, R15).
 - Lock on screen off, after idle time and in the background. A fixed 1 s pause after every
   answer that tells whether a password opens a vault.
 - Backup and device transfer are disabled. Plaintext never touches the disk outside the
@@ -133,12 +143,12 @@ and is not reliable for this.
 
 **Every other phone**
 1. Install Palimpsest and open it once.
-2. Settings → Backup and transfer → **Sync with a cloud file** → **Existing file**, and pick
-   the same file.
-3. The app tells you the file holds another container: a new phone starts a container of its
-   own, and only copies of one container can be merged. Choose **Replace with the sync file**
-   and type the password of any vault in it. Vaults that exist only on this phone are lost, so
-   export them first if you need them and import them afterwards.
+2. On the unlock screen: ⚙ → Backup and transfer → **Restore from a backup**, pick the same
+   file and type the password of any vault in it. A new phone starts a container of its own,
+   and only copies of one container can be merged. Vaults that exist only on this phone are
+   lost, so export them first if you need them and import them afterwards.
+3. Open a vault, then Settings → Backup and transfer → **Sync with a cloud file** →
+   **Existing file**, and pick the same file again.
 
 From then on each phone syncs on its own: when the app starts, when a vault is unlocked or
 locked, when you leave the app (at most every 15 minutes) and with **Sync now**. Sync needs no

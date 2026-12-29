@@ -14,6 +14,7 @@ Ground rules:
 ## Stage 1. Design and frame
 - [x] Material 3, colours from the wallpaper (Material You), dark / light / system theme in the settings
 - [x] A reading typeface; input fields in the theme's colours
+- [x] Themes made by picking colours or in CSS, with ready-made ones to start from; fonts from files; a theme per vault, kept inside it ([themes](themes.md))
 - [x] Three sections in the bottom navigation: Notes (a grid of cards), Diary (a timeline by date),
       To-do (a checklist, quick add, done items below)
 - [x] Search at the top: in Rust, ignoring case and diacritics, "ё" = "е"
